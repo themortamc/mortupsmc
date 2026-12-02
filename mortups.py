@@ -962,7 +962,9 @@ def invoke_restore(bname: str, proc: subprocess.Popen) -> bool:
 #  avoid "!backups" matching as "!backup" with an extra "s".
 # ─────────────────────────────────────────────────────────────────────────────
 
-_RE_STOP  = re.compile(r"\[Server thread/INFO\]: Stopping the server\s*$")
+# /stop feedback from console ("Stopping the server"), RCON ("[Rcon: Stopping the server]")
+# or an OP in game ("[Name: Stopping the server]").  Chat lines start with "<name>" so they never match.
+_RE_STOP  = re.compile(r"/INFO\]: (?:\[[^\]<>]+: )?Stopping the server\]?\s*$")
 _RE_CHAT  = re.compile(r"\[Server thread/INFO\][^:]*: <(\w+)> (.+)")
 _RE_CMD   = re.compile(
     r"\[Server thread/INFO\][^:]*: <(\w+)>\s+"
@@ -1714,7 +1716,7 @@ def main() -> None:
         if bk.get("enabled",True):
             write_log(f"Next backup: {datetime.fromtimestamp(next_backup):%H:%M}","cyan","SERVER")
 
-        log_pos               = LOG_FILE.stat().st_size if LOG_FILE.is_file() else 0
+        log_pos               = 0   # Minecraft starts a fresh latest.log on every launch
         restart_after_restore = False
 
         server_was_stable = False
@@ -1886,6 +1888,8 @@ def main() -> None:
 
         # ── Post-exit decision ─────────────────────────────────────────────────
 
+        *_, graceful_stop, log_pos = read_log(log_pos)
+        if graceful_stop: _st.intentional_stop = True
         exit_code=proc.returncode
         write_log(f"Server exited (code {exit_code}).","yellow","SERVER")
 
