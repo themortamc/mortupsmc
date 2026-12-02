@@ -102,8 +102,8 @@ _DEFAULT_JSONC = r"""{
   //    !calc <expr>         In-game calculator
   //    !seed                Show world seed (private, only visible to you)
   //    !replay start/stop/status   Control PCRC recorder
-  //    /login <password>    Log in  (private slash command)
-  //    /register <password> Create account  (private slash command)
+  //    /trigger register set <PIN>   Create account (only you see it)
+  //    /trigger login set <PIN>      Log in         (only you see it)
   //
   //  DISCORD COMMANDS  (!help in Discord for the full list):
   //    !help  !status  !say  !start  !stop  !restart  !test
@@ -211,9 +211,9 @@ _DEFAULT_JSONC = r"""{
   // No teleport happens — Minecraft already restores the player to their
   // last position on reconnect.  mortups simply freezes them THERE.
   //
-  // Authentication uses SLASH COMMANDS (/login, /register) which are logged
-  // in latest.log as "issued server command: /login password" but are
-  // COMPLETELY INVISIBLE to other players in chat.
+  // Authentication uses the vanilla /trigger command (no OP needed, nobody
+  // else sees it).  The password is a NUMERIC PIN (1-9 digits, not 0):
+  //   /trigger register set 4821     then next time    /trigger login set 4821
   //
   // IMPORTANT — add this to server.properties to prevent the survival window
   // before mortups reacts (mortups also does this automatically):
@@ -502,8 +502,9 @@ _C: Dict[str, str] = {
 if IS_WINDOWS:
     try:
         import ctypes
-        ctypes.windll.kernel32.SetConsoleMode(
-            ctypes.windll.kernel32.GetStdHandle(-11), 7)
+        if not ctypes.windll.kernel32.SetConsoleMode(
+                ctypes.windll.kernel32.GetStdHandle(-11), 7):
+            raise OSError("no ANSI")
     except Exception:
         _C = {k: "" for k in _C}
 
@@ -566,7 +567,11 @@ def _auto_download_file(url: str, dest: Path, label: str) -> bool:
     try:
         import urllib.request
         dest.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(url, str(dest))
+        tmp = dest.with_name(dest.name + ".dl")
+        req = urllib.request.Request(url, headers={"User-Agent": "mortups"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+        tmp.replace(dest)
         write_log(f"{label} downloaded to {dest}", "green", "INSTALL")
         return True
     except Exception as e:
@@ -905,7 +910,7 @@ def cmd_allowed(player: str, command: str) -> Tuple[bool, bool]:
 def new_backup(btype: str = "auto", name: str = "") -> str:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     bc    = _cfg["backups"]
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if name:
         safe  = re.sub(r'[\\/:*?"<>|]', "_", name.strip())
         fname = f"backup_{btype}_{safe}_{stamp}.7z"
@@ -920,7 +925,7 @@ def new_backup(btype: str = "auto", name: str = "") -> str:
     invoke_rcon("save-all"); invoke_rcon("save-off")
     time.sleep(bc["save_all_wait_sec"])
 
-    subprocess.run(
+    zr = subprocess.run(
         [SEVEN_ZIP,"a","-t7z",
          f"-mx={bc['compression_level']}", f"-mmt={bc['compression_threads']}",
          str(dest),"./"] + list(bc["exclusions"]),
@@ -928,6 +933,8 @@ def new_backup(btype: str = "auto", name: str = "") -> str:
     )
     invoke_rcon("save-on")
 
+    if zr.returncode > 1 and dest.is_file():   # 0 ok, 1 warning (file in use), 2+ error
+        dest.unlink()
     if dest.is_file():
         mb = round(dest.stat().st_size/1_048_576, 2)
         write_log(f"Backup OK: {fname} ({mb} MB)", "green", "BACKUP")
@@ -963,9 +970,13 @@ def backup_list() -> List[Path]:
 
 def invoke_restore(bname: str, proc: subprocess.Popen) -> bool:
     bpath = BACKUP_DIR / bname
-    if not bpath.is_file():
+    if Path(bname).name != bname or not bname.endswith(".7z") or not bpath.is_file():
         invoke_rcon(f"say {S}c[{S}4Restore{S}c] {S}fNot found: {S}e{bname}")
         invoke_rcon(f"say {S}c[Restore] {S}fUse {S}e!backups {S}fto list files.")
+        return False
+
+    if subprocess.run([SEVEN_ZIP,"t",str(bpath)], capture_output=True).returncode != 0:
+        invoke_rcon(f"say {S}c[Restore] {S}fBackup {S}e{bname} {S}fis corrupt — restore cancelled.")
         return False
 
     cds   = _cfg["backups"]["restore_countdown_sec"]
@@ -1005,8 +1016,10 @@ def invoke_restore(bname: str, proc: subprocess.Popen) -> bool:
         fp=SERVER_DIR/folder
         if fp.is_dir(): shutil.rmtree(fp, ignore_errors=True)
 
-    subprocess.run([SEVEN_ZIP,"x",str(bpath),f"-o{SERVER_DIR}","-y"], capture_output=True)
-    write_log("Restore complete.", "green", "RESTORE")
+    if subprocess.run([SEVEN_ZIP,"x",str(bpath),f"-o{SERVER_DIR}","-y"], capture_output=True).returncode > 1:
+        write_log(f"Restore FAILED extracting {bname}. Your previous world is in {snap}.", "red", "RESTORE")
+    else:
+        write_log("Restore complete.", "green", "RESTORE")
     _mirror_admin(f"Restored from: {bname}")
     return True
 
@@ -1017,37 +1030,22 @@ def invoke_restore(bname: str, proc: subprocess.Popen) -> bool:
 #  Reads latest.log from a byte offset.  Processes each line with these
 #  priorities (first match wins per line):
 #
-#  1. Slash auth command  (/login, /register)
-#     Logged as: "... PlayerName issued server command: /login password"
-#     INVISIBLE to other players in chat.  Works on vanilla 1.12.2.
+#  1. Graceful stop marker  ("Stopping the server")
+#  2. Chat line  — manager commands (!help, !backup, ...) and plain chat
+#  3. Join / leave events
 #
-#  2. Graceful stop marker  ("Stopping the server")
-#
-#  3. Chat line  — extract manager commands (!help, !backup, etc.)
-#                  and plain chat (for mirror forwarding)
-#
-#  4. Join / leave events
-#
-#  Regex for /login and /register is intentionally permissive to handle
-#  slight variations in the log timestamp/prefix format.
+#  Login is NOT read from the log (vanilla doesn't log player commands and
+#  chat text could fake it) — see LOGIN SYSTEM, it uses /trigger via RCON.
 #
 #  IMPORTANT: !backups MUST precede !backup in _RE_CMD alternation to
 #  avoid "!backups" matching as "!backup" with an extra "s".
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Matches:  "PlayerName issued server command: /login mypassword"
-# Handles vanilla 1.12.2 log format.  Uses .* to skip the timestamp prefix.
-_RE_AUTH  = re.compile(
-    r"(\w[\w\-]{1,15})\s+issued server command:\s+/(login|register)\s+(\S+)",
-    re.IGNORECASE,
-)
-_RE_STOP  = re.compile(r"Stopping the server", re.IGNORECASE)
+_RE_STOP  = re.compile(r"\[Server thread/INFO\]: Stopping the server\s*$")
 _RE_CHAT  = re.compile(r"\[Server thread/INFO\][^:]*: <(\w+)> (.+)")
 _RE_CMD   = re.compile(
     r"\[Server thread/INFO\][^:]*: <(\w+)>\s+"
-    r"(!help|!backups|!backup(?:\s+\S.*)?|!restore(?:\s+\S+)?"
-    r"|!save|!server|!mirror|!calc(?:\s+.+)?|!seed"
-    r"|!replay(?:\s+\S+)?)"
+    r"(!(?:help|backups|backup|restore|save|server|mirror|calc|seed|replay)(?!\S)(?:\s+.*)?)$"
 )
 _RE_JOIN  = re.compile(r"\[Server thread/INFO\][^:]*: (\w+) joined the game")
 _RE_LEAVE = re.compile(r"\[Server thread/INFO\][^:]*: (\w+) left the game")
@@ -1069,15 +1067,14 @@ def read_log(pos: int) -> Tuple[List,List,List,List,List,bool,int]:
     try:
         with open(LOG_FILE, "rb") as f:
             if f.seek(0,2) < pos: pos=0
-            f.seek(pos); data=f.read(); pos=f.tell()
+            f.seek(pos); data=f.read()
+        nl = data.rfind(b"\n")
+        data = data[:nl+1] if nl >= 0 else b""
+        pos += len(data)
 
         for line in data.decode("utf-8", errors="replace").splitlines():
-            # Priority 1: auth commands (slash commands, invisible in chat)
-            if m := _RE_AUTH.search(line):
-                auth.append((m.group(1), m.group(2).lower(), m.group(3)))
-
             # Priority 2: graceful stop
-            elif _RE_STOP.search(line):
+            if _RE_STOP.search(line):
                 graceful_stop = True
 
             # Priority 3: chat line
@@ -1212,12 +1209,8 @@ def _ensure_gamemode3() -> None:
 #      every 0.5 s (the poll interval when login is active).
 #
 #    Authentication:
-#      Players use /login <pw> and /register <pw> (slash commands).
-#      These are logged as "issued server command: /login pw" in latest.log
-#      but are COMPLETELY INVISIBLE to other players in chat.
-#      A rapid-poll thread reads the log every 0.2 s for up to 30 s after
-#      each join, posting auth events to _auth_event_queue for near-instant
-#      processing (no waiting for the main poll cycle).
+#      Players use /trigger register|login set <PIN> (vanilla, no OP,
+#      invisible to others).  mortups reads the score via RCON every 0.5 s.
 #
 #    On successful auth:
 #      gamemode survival  →  wait 300 ms  →  effect clear
@@ -1229,7 +1222,6 @@ def _ensure_gamemode3() -> None:
 
 _pending_login:    Dict[str, int]              = {}   # player_key -> failed attempts
 _pending_pos:      Dict[str, Tuple[float,...]] = {}   # player_key -> freeze position
-_auth_queue:       _queue_mod.Queue            = _queue_mod.Queue()
 
 
 def _accts_load() -> Dict[str, Any]:
@@ -1276,9 +1268,9 @@ def _login_freeze(player: str, is_registered: bool) -> None:
         invoke_rcon(f"effect {player} minecraft:blindness 30 255 true")
 
     if is_registered:
-        _bar(player, "Type /login <password> to enter.", "yellow")
+        _bar(player, "Type /trigger login set <PIN> to enter.", "yellow")
     else:
-        _bar(player, "Type /register <password> to create your account.", "yellow")
+        _bar(player, "Type /trigger register set <PIN> (numbers only) to create your account.", "yellow")
 
 
 def _login_restore(player: str) -> None:
@@ -1304,36 +1296,37 @@ def _refresh_freeze(key: str) -> None:
         invoke_rcon(f"tp {key} {pos[0]:.3f} {pos[1]:.3f} {pos[2]:.3f}")
 
 
-def _rapid_poll_thread(player: str, start_pos: int) -> None:
-    """
-    Reads the log every 0.2 s for up to 30 s after a player joins,
-    looking specifically for their /login or /register slash command.
-    Posts matches to _auth_queue for near-instant processing.
+_pending_name: Dict[str, str] = {}   # player_key -> real name (case matters for scoreboards)
 
-    This eliminates the delay that would otherwise come from waiting for the
-    next main-loop poll cycle (0.5 s when login is enabled).
-    """
-    pos      = start_pos
-    deadline = time.time() + 30.0
-    key      = player.lower()
 
-    while time.time() < deadline and key in _pending_login:
-        time.sleep(0.2)
-        if not LOG_FILE.is_file(): continue
-        try:
-            with open(LOG_FILE, "rb") as f:
-                sz = f.seek(0,2)
-                if sz < pos: pos=0
-                f.seek(pos); data=f.read(); pos=f.tell()
-            for line in data.decode("utf-8", errors="replace").splitlines():
-                if m := _RE_AUTH.search(line):
-                    if m.group(1).lower() == key:
-                        _auth_queue.put((m.group(1), m.group(2).lower(), m.group(3)))
-                        write_log(
-                            f"[RAPID] Detected /{m.group(2)} from '{player}'.",
-                            "darkgray", "LOGIN"
-                        )
-        except Exception: pass
+def _login_setup() -> None:
+    """Create the trigger objectives once (scoreboard only — no files touched by mortups)."""
+    for obj in ("login", "register"):
+        invoke_rcon(f"scoreboard objectives add {obj} trigger")
+
+
+def _arm_triggers(player: str) -> None:
+    """Reset both triggers to 0 and let the player use them again."""
+    for obj in ("login", "register"):
+        invoke_rcon(f"scoreboard players set {player} {obj} 0")
+        invoke_rcon(f"scoreboard players enable {player} {obj}")
+
+
+def _poll_auth_triggers() -> List[Tuple[str, str, str]]:
+    """
+    Vanilla 1.12.2 does not log player commands, so /login can't be read from
+    latest.log.  /trigger is vanilla, usable without OP and invisible to others:
+    the PIN arrives as a score that we read via RCON.
+    """
+    events = []
+    for key, name in list(_pending_name.items()):
+        if key not in _pending_login: continue
+        r = invoke_rcon(f"scoreboard players list {name}")
+        for action, val in re.findall(r"- (login|register): (-?\d+)", r):
+            if val != "0":
+                events.append((name, action, val))
+                _arm_triggers(name)
+    return events
 
 
 def process_auth_events(
@@ -1345,24 +1338,21 @@ def process_auth_events(
 
     accts = _accts_load()
 
-    # Drain events posted by rapid-poll threads
-    while True:
-        try: auth_events.append(_auth_queue.get_nowait())
-        except _queue_mod.Empty: break
+    auth_events = list(auth_events) + _poll_auth_triggers()
 
     for player in joins:
         key = player.lower()
         _pending_login[key] = 0
         write_log(f"'{player}' joined — awaiting authentication.", "yellow", "LOGIN")
+        _pending_name[key] = player
+        _arm_triggers(player)
         _login_freeze(player, is_registered=(key in accts))
-        threading.Thread(
-            target=_rapid_poll_thread, args=(player, log_pos), daemon=True
-        ).start()
 
     for player in leaves:
         k = player.lower()
         _pending_login.pop(k, None)
         _pending_pos.pop(k, None)
+        _pending_name.pop(k, None)
 
     lc  = _cfg["login"]
     max_att = lc.get("max_attempts", 5)
@@ -1371,24 +1361,24 @@ def process_auth_events(
         key = player.lower()
         if key not in _pending_login: continue   # already authed; ignore duplicate
         if not pw:
-            _bar(player, f"Usage: /{action} <password>", "red"); continue
+            _bar(player, f"Usage: /trigger {action} set <PIN>", "red"); continue
 
         if action == "register":
             if key in accts:
-                _bar(player, "Already registered. Use /login <password>", "red"); continue
+                _bar(player, "Already registered. Use /trigger login set <PIN>", "red"); continue
             salt = secrets.token_hex(16)
             accts[key] = {"salt": salt, "hash": _hash_pw(pw, salt)}
             _accts_save(accts)
-            _pending_login.pop(key, None)
+            _pending_login.pop(key, None); _pending_name.pop(key, None)
             _login_restore(player)
             write_log(f"'{player}' registered and logged in.", "green", "LOGIN")
 
         elif action == "login":
             if key not in accts:
-                _bar(player, "No account. Use /register <password>", "red"); continue
+                _bar(player, "No account. Use /trigger register set <PIN>", "red"); continue
             entry = accts[key]
             if _hash_pw(pw, entry["salt"]) == entry["hash"]:
-                _pending_login.pop(key, None)
+                _pending_login.pop(key, None); _pending_name.pop(key, None)
                 _login_restore(player)
                 write_log(f"'{player}' logged in.", "green", "LOGIN")
             else:
@@ -1422,6 +1412,8 @@ def _restore_online_pending() -> None:
     for player in [p.strip() for p in m.group(1).split(",") if p.strip()]:
         key = player.lower()
         _pending_login[key] = 0
+        _pending_name[key] = player
+        _arm_triggers(player)
         _login_freeze(player, is_registered=(key in accts))
 
 
@@ -1467,7 +1459,14 @@ def _safe_calc(expr: str) -> str:
                 op = type(node.op)
                 if op not in _CALC_OPS:
                     raise ValueError(f"Unsupported operator: {op.__name__}")
-                return _CALC_OPS[op](_eval(node.left), _eval(node.right))
+                left, right = _eval(node.left), _eval(node.right)
+                # 9^9^9^9 would freeze the whole manager computing a giant integer
+                if op is _ast_mod.Pow and (abs(right) > 1000 or (abs(left) > 10000 and abs(right) > 20)):
+                    raise ValueError("number too big")
+                if op is _ast_mod.Mult and isinstance(left, int) and isinstance(right, int) \
+                        and left.bit_length() + right.bit_length() > 4000:
+                    raise ValueError("number too big")
+                return _CALC_OPS[op](left, right)
             if isinstance(node, _ast_mod.UnaryOp):
                 op = type(node.op)
                 if op not in _CALC_OPS:
@@ -1531,7 +1530,8 @@ def mirror_start() -> str:
     if not (sdp/jar).is_file(): return f"Mirror jar not found: {sdp/jar}"
     if _mirror_proc and _mirror_proc.poll() is None: return "Mirror already running."
     ram=mc.get("server_ram_gb",2); java=mc.get("server_java_exe","java")
-    _mirror_proc=subprocess.Popen([java,f"-Xmx{ram}G",f"-Xms{ram}G","-jar",jar,"nogui"],cwd=str(sdp))
+    try: _mirror_proc=subprocess.Popen([java,f"-Xmx{ram}G",f"-Xms{ram}G","-jar",jar,"nogui"],cwd=str(sdp))
+    except OSError as e: return f"Could not start mirror ({java}): {e}"
     write_log(f"Mirror started (PID {_mirror_proc.pid}).", "blue", "MIRROR")
     return f"Mirror started (PID {_mirror_proc.pid})."
 
@@ -1869,8 +1869,8 @@ def _ingame_help(player: str) -> None:
     _add("seed",    "Show world seed (private)",  sd.get("enabled",True))
     _add("replay",  "Control PCRC recorder  start/stop/status", pcrc.get("enabled",False))
     if lc.get("enabled",False):
-        lines.append(f"{S}a/login {S}7<pw> {S}f— Log in (private)")
-        lines.append(f"{S}a/register {S}7<pw> {S}f— Create account (private)")
+        lines.append(f"{S}a/trigger login set {S}7<PIN> {S}f— Log in (private)")
+        lines.append(f"{S}a/trigger register set {S}7<PIN> {S}f— Create account (private)")
 
     for line in lines:
         invoke_rcon(f"say {line}")
@@ -1967,7 +1967,8 @@ def _start_discord_bot() -> None:
     import discord, asyncio as _aio
 
     token = dcfg.get("bot_token","")
-    cid   = int(dcfg.get("channel_id",0))
+    try: cid = int(dcfg.get("channel_id") or 0)
+    except (TypeError, ValueError): cid = 0
     pfx   = dcfg.get("command_prefix","!")
     bc    = _cfg["bot_control"]
 
@@ -2009,7 +2010,7 @@ def _start_discord_bot() -> None:
         elif cmd=="status":
             r=await loop.run_in_executor(None,invoke_rcon,"list")
             alive=_st.proc is not None and _st.proc.poll() is None
-            if r: await reply(f"✅ **Online** (PID `{_st.proc.pid}`)\n```{r}```")
+            if r: await reply(f"✅ **Online** (PID `{_st.proc.pid if _st.proc else '?'}`)\n```{r}```")
             elif alive: await reply(f"⚠️ **Starting** (PID `{_st.proc.pid}`) — RCON not ready.")
             else: await reply("❌ **Offline**")
 
@@ -2084,7 +2085,8 @@ def _start_discord_bot() -> None:
             elif sub=="stop":  r=await loop.run_in_executor(None,mirror_stop);  await reply(f"⏹️ {r}")
             else:
                 addr=_cfg["mirror"].get("public_address","not configured")
-                await reply(f"🪞 **Mirror**: `{addr}`\n{mirror_status()}\n`!mirror status/sync/start/stop`")
+                ms=await loop.run_in_executor(None,mirror_status)
+                await reply(f"🪞 **Mirror**: `{addr}`\n{ms}\n`!mirror status/sync/start/stop`")
 
         elif cmd=="bot":
             if not bc.get("enabled",False):
@@ -2218,6 +2220,8 @@ def main() -> None:
     # Auto-set gamemode=3 when login is enabled
     if lg["enabled"]:
         _ensure_gamemode3()
+        write_log("[NOTICE] Login uses /trigger: players register with a numeric PIN "
+                  "(/trigger register set 1234).", "yellow", "LOGIN")
 
     # Auto-download optional tools
     if pc.get("enabled",False) and not pc.get("pyz_path",""):
@@ -2263,7 +2267,9 @@ def main() -> None:
 
         write_log(f"Server started (PID {proc.pid}). Waiting {_sc['startup_wait_sec']}s...","green","SERVER")
         discord_send(f"▶️ **Server started** (PID `{proc.pid}`) — loading world...")
-        time.sleep(_sc["startup_wait_sec"])
+        for _ in range(int(_sc["startup_wait_sec"])):
+            if proc.poll() is not None: break
+            time.sleep(1)
 
         if bk.get("enabled",True) and bk.get("on_start",False) and not restart_after_restore:
             new_backup("startup")
@@ -2279,6 +2285,7 @@ def main() -> None:
         restart_after_restore = False
         _pending_login.clear()
         _pending_pos.clear()
+        if lg["enabled"]: _login_setup()
         _restore_online_pending()
 
         server_was_stable = False
@@ -2332,7 +2339,7 @@ def main() -> None:
 
                 # Block commands from unauthenticated players
                 if lg["enabled"] and player.lower() in _pending_login:
-                    _bar(player,"Authenticate first: /login <pw>  or  /register <pw>","red")
+                    _bar(player,"Authenticate first: /trigger login set <PIN>","red")
                     continue
 
                 enabled, allowed = cmd_allowed(player, cmd.lstrip("!"))
@@ -2510,7 +2517,7 @@ def main() -> None:
                 f"Attempt **{_crash_count}/{cr['max_retries'] if cr['max_retries']>0 else '∞'}**."
             )
             max_r=cr["max_retries"]
-            if max_r>0 and _crash_count>=max_r:
+            if max_r>0 and _crash_count>max_r:
                 write_log(f"Max crash retries ({max_r}) reached.","red","CRASH")
                 discord_send(f"🛑 **Max retries ({max_r}) reached.** Manual intervention required.")
                 keep_running=False
@@ -2524,6 +2531,8 @@ def main() -> None:
 
     if _mirror_proc and _mirror_proc.poll() is None:
         write_log(f"Mirror: {mirror_stop()}", "blue","MIRROR")
+    if bu.get("enabled",False) and _bungee.is_alive(): _bungee.stop()
+    if _pcrc.is_alive(): _pcrc.stop()
     print()
     write_log("Manager stopped.", "darkgray","INFO")
 
