@@ -262,6 +262,7 @@ _DEFAULT_JSONC = r"""{
     "enabled": true,
     "pyz_path": "",               // Blank = auto-download to pcrc/ folder
     "work_dir": "",               // Blank = pcrc/ folder next to mortups.py
+    "username": "PCRC_bot",       // Name it joins with on offline servers (whitelist it if needed)
     "extra_args": [],
     "auto_restart": false,
     "max_restarts": 3,
@@ -846,6 +847,29 @@ def invoke_rcon(cmd: str) -> str:
     return _rcon_to(r["host"], r["port"], r["password"], cmd)
 
 
+def server_console(cmd: str) -> None:
+    """
+    Type a command into the SMP's own console.  In 1.12.2, RCON commands run on
+    the RCON thread, in parallel with the world tick: save-all/save-off sent that
+    way can crash the server (ConcurrentModificationException).  Console commands
+    run on the server thread, so they are safe.
+    """
+    p = _st.proc
+    try:
+        p.stdin.write((cmd + "\n").encode()); p.stdin.flush()
+    except Exception:
+        invoke_rcon(cmd)   # no console (server not started by mortups)
+
+
+def _forward_keyboard() -> None:
+    """What you type in mortups' window still goes to the server console."""
+    for line in sys.stdin:
+        p = _st.proc
+        if p and p.poll() is None and p.stdin:
+            try: p.stdin.write(line.encode()); p.stdin.flush()
+            except Exception: pass
+
+
 def invoke_mirror_rcon(cmd: str) -> str:
     mr = _cfg["mirror"]["rcon"]
     return _rcon_to(mr["host"], mr["port"], mr["password"], cmd)
@@ -882,7 +906,23 @@ def cmd_allowed(player: str, command: str) -> Tuple[bool, bool]:
 #  BACKUP
 # ─────────────────────────────────────────────────────────────────────────────
 
+_backup_lock = threading.Lock()
+
+
+def backup_async(btype: str, name: str = "") -> None:
+    """Back up in the background so chat bridge and commands keep working meanwhile."""
+    if _backup_lock.locked():
+        write_log("A backup is already running — this one is skipped.", "yellow", "BACKUP")
+        return
+    threading.Thread(target=new_backup, args=(btype, name), daemon=True, name="backup").start()
+
+
 def new_backup(btype: str = "auto", name: str = "") -> str:
+    with _backup_lock:   # one backup at a time; sync callers (stop/restore) wait for a running one
+        return _new_backup(btype, name)
+
+
+def _new_backup(btype: str, name: str) -> str:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     bc    = _cfg["backups"]
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -897,7 +937,7 @@ def new_backup(btype: str = "auto", name: str = "") -> str:
 
     write_log(f"Starting backup ({btype}): {fname}", "cyan", "BACKUP")
     invoke_rcon(f"say {S}e[{S}6Backup{S}e] {S}7Starting: {label}{S}7...")
-    invoke_rcon("save-all"); invoke_rcon("save-off")
+    server_console("save-all"); server_console("save-off")
     time.sleep(bc["save_all_wait_sec"])
 
     zr = subprocess.run(
@@ -906,7 +946,7 @@ def new_backup(btype: str = "auto", name: str = "") -> str:
          str(dest),"./"] + list(bc["exclusions"]),
         cwd=str(SERVER_DIR), capture_output=True,
     )
-    invoke_rcon("save-on")
+    server_console("save-on")
 
     if zr.returncode > 1 and dest.is_file():   # 0 ok, 1 warning (file in use), 2+ error
         dest.unlink()
@@ -944,6 +984,9 @@ def backup_list() -> List[Path]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def invoke_restore(bname: str, proc: subprocess.Popen) -> bool:
+    if _backup_lock.locked():
+        invoke_rcon(f"say {S}c[Restore] {S}fA backup is running — try again when it finishes.")
+        return False
     bpath = BACKUP_DIR / bname
     if Path(bname).name != bname or not bname.endswith(".7z") or not bpath.is_file():
         invoke_rcon(f"say {S}c[{S}4Restore{S}c] {S}fNot found: {S}e{bname}")
@@ -965,7 +1008,7 @@ def invoke_restore(bname: str, proc: subprocess.Popen) -> bool:
     time.sleep(1)
 
     invoke_rcon(f"say {S}c[Restore] {S}fSaving and shutting down...")
-    invoke_rcon("save-all"); time.sleep(3)
+    server_console("save-all"); time.sleep(3)
 
     snap = f"backup_pre-restore_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.7z"
     write_log(f"Pre-restore snapshot: {snap}", "cyan", "RESTORE")
@@ -1147,7 +1190,7 @@ def mirror_sync_world() -> str:
     if not mirror_dir: return "mirror.server_dir not configured."
     if not mirror_dir.is_dir(): return f"Mirror directory not found: {mirror_dir}"
     write_log("World sync: saving main server...", "cyan", "MIRROR")
-    invoke_rcon("save-all"); time.sleep(3)
+    server_console("save-all"); time.sleep(3)
     was_running = side_running("mirror")
     if was_running: mirror_stop(); time.sleep(5)
     folders=mc.get("world_folders",["world","world_nether","world_the_end"])
@@ -1215,6 +1258,10 @@ def bridge_poll_sides() -> None:
 #  PCRC MANAGER  (Replay Recorder)
 # ─────────────────────────────────────────────────────────────────────────────
 
+_PCRC_DEPS = [("cryptography", "cryptography"), ("requests", "requests"), ("pynbt", "pynbt"),
+              ("redbaron", "redbaron"), ("colorlog", "colorlog"), ("ruamel.yaml", "ruamel.yaml")]
+
+
 class _PCRCManager:
     def __init__(self):
         self.proc:           Optional[subprocess.Popen] = None
@@ -1230,6 +1277,49 @@ class _PCRCManager:
         wd  = Path(pc["work_dir"]) if pc.get("work_dir") else _SCRIPT_DIR/"pcrc"
         auto = wd/"PCRC.pyz"
         return auto if auto.is_file() else None
+
+    def _wd(self) -> Path:
+        pc = self._pcfg()
+        return Path(pc["work_dir"]) if pc.get("work_dir") else _SCRIPT_DIR/"pcrc"
+
+    def _prepare(self) -> Optional[str]:
+        """Install PCRC's libraries and write its config.json.  Returns an error to show, or None."""
+        for pkg, imp in _PCRC_DEPS:
+            if not _pip_install(pkg, imp):
+                return f"Could not install {pkg} (PCRC needs it). Try: python -m pip install {pkg}"
+        wd = self._wd(); wd.mkdir(parents=True, exist_ok=True)
+        cfgf = wd / "config.json"
+        if cfgf.is_file():
+            try: auth = json.loads(cfgf.read_text(encoding="utf-8")).get("authenticate_type", "offline")
+            except Exception: auth = "offline"
+        else:
+            sp = SERVER_DIR / "server.properties"
+            props = sp.read_text(errors="replace") if sp.is_file() else ""
+            auth = "offline" if re.search(r"^online-mode\s*=\s*false", props, re.M) else "microsoft"
+            cfgf.write_text(json.dumps({
+                "authenticate_type": auth, "username": self._pcfg().get("username", "PCRC_bot"),
+                "store_token": True, "address": "127.0.0.1", "port": _server_port(),
+                "server_name": "SMP", "initial_version": "1.12.2",
+            }, indent=4), encoding="utf-8")
+            write_log(f"[NOTICE] PCRC config created ({auth} account): {cfgf}", "yellow", "PCRC")
+        if auth == "microsoft" and not (wd / "token.json").is_file():
+            return ("PCRC needs its own Minecraft account (the server is premium) and it isn't logged in yet. "
+                    f"Once, on the server PC: open a console in {wd} and run  \"{sys.executable}\" PCRC.pyz  "
+                    "then follow the Microsoft link, and type exit when it says it is logged in. "
+                    "After that !replay start works.")
+        return None
+
+    def _launch(self, pyz: Path) -> None:
+        self.proc = subprocess.Popen(
+            [sys.executable, str(pyz)] + list(self._pcfg().get("extra_args", [])), cwd=str(self._wd()),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self._send("start")   # PCRC waits for "start" on its console before recording
+        threading.Thread(target=self._pipe, daemon=True, name="pcrc-pipe").start()
+
+    def _send(self, line: str) -> None:
+        try:
+            self.proc.stdin.write((line + "\n").encode()); self.proc.stdin.flush()
+        except Exception: pass
 
     def _pipe(self) -> None:
         if not self.proc: return
@@ -1249,15 +1339,12 @@ class _PCRCManager:
             else: return ("PCRC.pyz not found. Set pcrc.pyz_path in config, "
                           "or set auto_install.pcrc_download = true.")
         pc  = self._pcfg()
-        wd  = Path(pc["work_dir"]) if pc.get("work_dir") else _SCRIPT_DIR/"pcrc"
-        wd.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, str(pyz)] + list(pc.get("extra_args",[]))
-        try:
-            self.proc = subprocess.Popen(cmd, cwd=str(wd),
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        err = self._prepare()
+        if err:
+            write_log(err, "yellow", "PCRC"); return err
+        try: self._launch(pyz)
         except Exception as e: return f"Failed to launch PCRC: {e}"
-        self._running = True
-        threading.Thread(target=self._pipe, daemon=True, name="pcrc-pipe").start()
+        self._running = True; self._restart_count = 0
         if pc.get("auto_restart",False):
             threading.Thread(target=self._watch, daemon=True, name="pcrc-watch").start()
         write_log(f"PCRC started (PID {self.proc.pid}).", "blue", "PCRC")
@@ -1280,12 +1367,8 @@ class _PCRCManager:
                 if not self._running: break
                 pyz=self._resolve_pyz()
                 if pyz is None: break
-                wd=Path(pc["work_dir"]) if pc.get("work_dir") else _SCRIPT_DIR/"pcrc"
                 try:
-                    self.proc=subprocess.Popen(
-                        [sys.executable,str(pyz)]+list(pc.get("extra_args",[])),
-                        cwd=str(wd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                    threading.Thread(target=self._pipe,daemon=True,name="pcrc-pipe").start()
+                    self._launch(pyz)
                     write_log(f"PCRC restarted (PID {self.proc.pid}).","blue","PCRC")
                 except Exception as e: write_log(f"PCRC restart failed: {e}","red","PCRC"); break
             time.sleep(2)
@@ -1294,7 +1377,11 @@ class _PCRCManager:
         self._running=False; self._restart_count=0
         if not self.proc or self.proc.poll() is not None: return "PCRC is not running."
         try:
+            self._send("stop"); self._send("exit")   # lets PCRC finish writing the .mcpr
+            self.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
             self.proc.terminate()
+        try:
             self.proc.wait(timeout=10)
         except Exception:
             try: self.proc.kill()
@@ -1873,6 +1960,9 @@ def main() -> None:
 
     poll_sec = 2 if _cfg["bridge"]["enabled"] else 10
 
+    if sys.stdin and sys.stdin.isatty():
+        threading.Thread(target=_forward_keyboard, daemon=True, name="keyboard").start()
+
     keep_running          = True
     restart_after_restore = False
 
@@ -1882,7 +1972,7 @@ def main() -> None:
         write_log(f"Command: {_sc['java_exe']} {' '.join(JAVA_ARGS)}","darkgray","SERVER")
 
         server_start   = time.time()
-        proc           = subprocess.Popen([_sc["java_exe"]]+JAVA_ARGS, cwd=str(SERVER_DIR))
+        proc           = subprocess.Popen([_sc["java_exe"]]+JAVA_ARGS, cwd=str(SERVER_DIR), stdin=subprocess.PIPE)
         _st.proc       = proc
         _st.discord_restart = _st.intentional_stop = False
 
@@ -1898,7 +1988,7 @@ def main() -> None:
             time.sleep(1)
 
         if bk.get("enabled",True) and bk.get("on_start",False) and not restart_after_restore:
-            new_backup("startup")
+            backup_async("startup")
 
         next_backup = (
             time.time() + bk["interval_min"]*60
@@ -1925,7 +2015,7 @@ def main() -> None:
 
             # Automatic backup
             if bk.get("enabled",True) and time.time()>=next_backup:
-                new_backup("auto")
+                backup_async("auto")
                 next_backup=time.time()+bk["interval_min"]*60
                 write_log(f"Next backup: {datetime.fromtimestamp(next_backup):%H:%M}","darkgray","SERVER")
 
@@ -1952,7 +2042,7 @@ def main() -> None:
                         write_log(f"Nobody online for {hb['idle_min']} min — hibernating.", "cyan", "HIBERNATE")
                         discord_send("💤 **Hibernating** — join the server or use `!start` to wake it up.")
                         _st.hibernating = _st.intentional_stop = True
-                        invoke_rcon("save-all"); invoke_rcon("stop")
+                        server_console("save-all"); invoke_rcon("stop")
                 else:
                     empty_since = None
 
@@ -1991,7 +2081,7 @@ def main() -> None:
                         invoke_rcon(f"say {S}c[Manager] {S}fBackups are disabled.")
                     else:
                         write_log(f"'{player}' backup"+(f": '{arg}'" if arg else "."), "cyan","CMD")
-                        new_backup("manual",arg)
+                        backup_async("manual",arg)
 
                 # ── !backups ──────────────────────────────────────────────────
                 elif cmd=="!backups":
@@ -2126,6 +2216,9 @@ def main() -> None:
         if side_running(key): write_log(f"{_SERVER_NAMES[key]}: {side_stop(key)}", "blue","MIRROR")
     if _pcrc.is_alive(): _pcrc.stop()
     print()
+    if _backup_lock.locked():
+        write_log("Waiting for the running backup to finish...", "yellow","BACKUP")
+    with _backup_lock: pass
     write_log("Manager stopped.", "darkgray","INFO")
 
 
