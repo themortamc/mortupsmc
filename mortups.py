@@ -303,7 +303,6 @@ _DEFAULT_JSONC = r"""{
     "sync_admin":  false,
     "world_sync_enabled": false,
     "world_sync_interval_min": 0,  // 0 = manual only via !mirror sync
-    "world_folders": ["world", "world_nether", "world_the_end"],
     "prefix": "[Main]"
   },
 
@@ -711,6 +710,23 @@ def _mirror_dir() -> Optional[Path]:
     return _side_dir("mirror")
 
 
+def _level_name(server_dir: Path) -> str:
+    """World folder name of a server (level-name in its server.properties)."""
+    sp = server_dir / "server.properties"
+    try:
+        m = re.search(r"^level-name\s*=\s*(.+?)\s*$", sp.read_text(errors="replace"), re.M)
+        if m: return m.group(1)
+    except Exception: pass
+    return "world"
+
+
+def _world_pairs(mirror_dir: Path) -> List[Tuple[Path, Path]]:
+    """(SMP folder, mirror folder) for the world and its Bukkit-style _nether/_the_end, if any."""
+    src, dst = _level_name(SERVER_DIR), _level_name(mirror_dir)
+    return [(SERVER_DIR / (src + sfx), mirror_dir / (dst + sfx)) for sfx in ("", "_nether", "_the_end")
+            if (SERVER_DIR / (src + sfx)).is_dir()]
+
+
 def _setup_side(key: str) -> bool:
     """
     First-run setup of the mirror (copy of the SMP) or the CMP (empty superflat).
@@ -749,6 +765,7 @@ def _setup_side(key: str) -> bool:
             "gamemode": 1 if creative else 0,
             "force-gamemode": "true" if creative else "false",
             "motd": f"{label} - mortups",
+            "level-name": _level_name(SERVER_DIR) if key == "mirror" else "world",
         }
         if key == "cmp":
             props.update({"level-type": "FLAT", "generate-structures": "false",
@@ -757,11 +774,10 @@ def _setup_side(key: str) -> bool:
             "".join(f"{k}={v}\n" for k, v in props.items()), encoding="utf-8")
         write_log(f"Wrote {md/'server.properties'} (port {props['server-port']}, RCON {props['rcon.port']}).", "green", "SETUP")
         if key == "mirror":
-            for folder in mc.get("world_folders", ["world"]):
-                src, dst = SERVER_DIR / folder, md / folder
-                if src.is_dir() and not dst.exists():
+            for src, dst in _world_pairs(md):
+                if not dst.exists():
                     shutil.copytree(str(src), str(dst))
-                    write_log(f"Copied {folder} -> mirror (main world untouched).", "green", "SETUP")
+                    write_log(f"Copied {src.name} -> mirror (main world untouched).", "green", "SETUP")
     return True
 
 
@@ -1189,18 +1205,19 @@ def mirror_sync_world() -> str:
     mirror_dir=_mirror_dir()
     if not mirror_dir: return "mirror.server_dir not configured."
     if not mirror_dir.is_dir(): return f"Mirror directory not found: {mirror_dir}"
+    pairs = _world_pairs(mirror_dir)
+    if not pairs:
+        return (f"SMP world not found: {SERVER_DIR / _level_name(SERVER_DIR)} "
+                "(level-name in server.properties). Nothing was changed.")
     write_log("World sync: saving main server...", "cyan", "MIRROR")
     server_console("save-all"); time.sleep(3)
     was_running = side_running("mirror")
     if was_running: mirror_stop(); time.sleep(5)
-    folders=mc.get("world_folders",["world","world_nether","world_the_end"])
     copied=[]
-    for folder in folders:
-        src=SERVER_DIR/folder; dst=mirror_dir/folder
-        if not src.is_dir(): continue
+    for src, dst in pairs:
         if dst.is_dir(): shutil.rmtree(dst, ignore_errors=True)
-        try: shutil.copytree(str(src),str(dst)); copied.append(folder)
-        except Exception as e: write_log(f"Failed to copy {folder}: {e}","red","MIRROR")
+        try: shutil.copytree(str(src),str(dst)); copied.append(f"{src.name} -> {dst.name}")
+        except Exception as e: write_log(f"Failed to copy {src.name}: {e}","red","MIRROR")
     if was_running: time.sleep(2); mirror_start()
     return f"World sync done. Copied: {', '.join(copied) or 'none'}."
 
