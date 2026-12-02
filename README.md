@@ -40,6 +40,11 @@ La primera vez, con tu confirmación, crea `creative/` con su jar, `server.prope
 
 `"server": { "carpet": true }` → baja el Carpet 1.12.2 de [gnembon/carpetmod112](https://github.com/gnembon/carpetmod112) y arma `server-carpet.jar` a partir del vanilla. Tu `server.jar` queda igual. Si el jar no es vanilla 1.12.2 exacto (Forge, Spigot…), avisa y no aplica Carpet.
 
+## Hibernación
+
+`"hibernate": { "enabled": true, "idle_min": 10 }` → si no hay nadie conectado durante 10 min, guarda y apaga el server.
+Mientras duerme, en la lista de servers aparece como *dormido*; el primero que intenta entrar lo despierta (vuelve a conectarse en ~30 s). También se despierta con `!start` en Discord.
+
 ## Comandos en el juego
 
 | Comando | Qué hace |
@@ -53,13 +58,13 @@ La primera vez, con tu confirmación, crea `creative/` con su jar, `server.prope
 | `!calc <cuenta>` | Calculadora |
 | `!seed` | Semilla (solo la ves vos) |
 | `!replay start/stop/status` | Grabación con PCRC |
-| `/register <clave>` `/login <clave>` | Si el login está activo |
+| `/trigger register set <PIN>` · `/trigger login set <PIN>` | Login (PIN numérico, nadie más lo ve) |
 
 Discord: `!status !say !start !stop !restart !mirror … !bot … !bungee … !replay …` (ver `!help`).
 
 ## Funciones (todas se prenden en `mortups.jsonc`)
 
-Backups automáticos con retención · permisos por comando · login · reinicio tras crash · bot de Discord · BungeeCord · server espejo · PCRC (replays) · bots de Carpet.
+Backups automáticos con retención · permisos por comando · login con PIN · hibernación · reinicio tras crash · bot de Discord · BungeeCord · server espejo · PCRC (replays) · bots de Carpet.
 
 ## Licencia
 

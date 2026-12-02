@@ -246,6 +246,20 @@ _DEFAULT_JSONC = r"""{
   },
 
 
+  // ── HIBERNATE ───────────────────────────────────────────────────────────────
+  //
+  // Stops the main server when nobody is online for idle_min minutes, to
+  // save RAM/CPU.  While asleep, mortups answers on the server port: the
+  // server list shows it as sleeping, and the first player who tries to
+  // join wakes it up (they reconnect ~30 s later).  Discord !start too.
+  //
+  "hibernate": {
+    "enabled": false,
+    "idle_min": 10,
+    "motd": "Sleeping - join to wake me up",
+    "wake_message": "Waking up the server... reconnect in 30 seconds."
+  },
+
   // ── DISCORD ─────────────────────────────────────────────────────────────────
   //
   // SETUP:
@@ -1919,6 +1933,105 @@ def _discord_help() -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+#  HIBERNATE  — tiny fake server on the game port while the real one sleeps
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _server_port() -> int:
+    sp = SERVER_DIR / "server.properties"
+    try:
+        m = re.search(r"^server-port\s*=\s*(\d+)", sp.read_text(errors="replace"), re.M)
+        return int(m.group(1)) if m else 25565
+    except Exception:
+        return 25565
+
+
+def _mc_varint(n: int) -> bytes:
+    out = b""
+    while True:
+        b = n & 0x7F; n >>= 7
+        if n: out += bytes([b | 0x80])
+        else: return out + bytes([b])
+
+
+def _mc_read_varint(sock: socket.socket) -> int:
+    n = shift = 0
+    for _ in range(5):
+        c = sock.recv(1)
+        if not c: raise ConnectionError
+        n |= (c[0] & 0x7F) << shift; shift += 7
+        if not c[0] & 0x80: return n
+    raise ValueError("bad varint")
+
+
+def _mc_read_packet(sock: socket.socket) -> bytes:
+    n = _mc_read_varint(sock)
+    if not 0 < n < 4096: raise ValueError("bad packet")
+    data = b""
+    while len(data) < n:
+        c = sock.recv(n - len(data))
+        if not c: raise ConnectionError
+        data += c
+    return data
+
+
+def _mc_send(sock: socket.socket, pid: int, payload: bytes) -> None:
+    body = _mc_varint(pid) + payload
+    sock.sendall(_mc_varint(len(body)) + body)
+
+
+def _mc_str(text: str) -> bytes:
+    b = text.encode("utf-8")
+    return _mc_varint(len(b)) + b
+
+
+def _hibernate_wait() -> bool:
+    """Block until a player tries to join or Discord sends !start.  True = wake up."""
+    hb = _cfg["hibernate"]; port = _server_port()
+    for attempt in range(15):                   # the port takes a moment to free after java exits
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("0.0.0.0", port)); srv.listen(5); srv.settimeout(1.0)
+            break
+        except OSError as e:
+            srv.close(); time.sleep(2)
+            if attempt == 14:
+                write_log(f"Hibernate: cannot listen on port {port} ({e}). Waking up now.", "red", "HIBERNATE")
+                return True
+    write_log(f"Hibernating — waiting for a player on port {port} (or Discord !start).", "cyan", "HIBERNATE")
+    try:
+        while True:
+            try:
+                dcmd, dauthor = _dcmd_queue.get_nowait()
+                if dcmd in ("start", "restart"):
+                    write_log(f"Woken up by Discord ({dauthor}).", "cyan", "HIBERNATE"); return True
+            except _queue_mod.Empty: pass
+            try: conn, addr = srv.accept()
+            except socket.timeout: continue
+            with conn:
+                try:
+                    conn.settimeout(3)
+                    hs = _mc_read_packet(conn)          # handshake: id, proto, host, port, next_state
+                    next_state = hs[-1]
+                    if next_state == 1:                 # server list ping
+                        _mc_read_packet(conn)
+                        status = {"version": {"name": "1.12.2", "protocol": 340},
+                                  "players": {"max": 0, "online": 0},
+                                  "description": {"text": hb.get("motd", "Sleeping")}}
+                        _mc_send(conn, 0, _mc_str(json.dumps(status)))
+                        ping = _mc_read_packet(conn)
+                        _mc_send(conn, 1, ping[1:])
+                    elif next_state == 2:               # someone wants to play
+                        _mc_send(conn, 0, _mc_str(json.dumps({"text": hb.get("wake_message", "Waking up...")})))
+                        write_log(f"Join attempt from {addr[0]} — waking up.", "cyan", "HIBERNATE")
+                        return True
+                except Exception:
+                    pass
+    finally:
+        srv.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 #  SHARED STATE
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1926,6 +2039,7 @@ class _St:
     proc:             Optional[subprocess.Popen] = None
     discord_restart:  bool = False
     intentional_stop: bool = False
+    hibernating:      bool = False
 
 _st           = _St()
 _crash_count: int = 0
@@ -2175,6 +2289,7 @@ def main() -> None:
     row(f"  Crash rst : {'enabled  max='+str(cr['max_retries']) if cr['enabled'] else 'disabled'}")
     row(f"  Mirror    : {'enabled' if mr['enabled'] else 'disabled'}")
     row(f"  BungeeCord: {'enabled' if bu['enabled'] else 'disabled'}")
+    row(f"  Hibernate : {'after '+str(_cfg['hibernate']['idle_min'])+' min empty' if _cfg['hibernate']['enabled'] else 'disabled'}")
     row(f"  Discord   : {'enabled' if dc['enabled'] else 'disabled'}")
     row(f"  Bot ctrl  : {'enabled (Carpet)' if bc['enabled'] else 'disabled'}")
     row(f"  PCRC      : {'enabled' if pc['enabled'] else 'disabled'}")
@@ -2289,6 +2404,10 @@ def main() -> None:
         _restore_online_pending()
 
         server_was_stable = False
+        hb               = _cfg["hibernate"]
+        next_idle_check  = time.time() + 60
+        empty_since: Optional[float] = None
+        _st.hibernating  = False
         stable_at         = server_start + cr["stable_after_min"]*60
 
         # ── Inner loop ────────────────────────────────────────────────────────
@@ -2315,6 +2434,20 @@ def main() -> None:
                 write_log("Scheduled mirror world sync...","cyan","MIRROR")
                 threading.Thread(target=mirror_sync_world,daemon=True).start()
                 next_mirror_sync=time.time()+sync_min*60
+
+            # Hibernate when nobody is online for idle_min
+            if hb["enabled"] and time.time() >= next_idle_check and not _st.intentional_stop:
+                next_idle_check = time.time() + 60
+                m_ = re.search(r"There are (\d+)", invoke_rcon("list") or "")
+                if m_ and m_.group(1) == "0":
+                    empty_since = empty_since or time.time()
+                    if time.time() - empty_since >= hb["idle_min"] * 60:
+                        write_log(f"Nobody online for {hb['idle_min']} min — hibernating.", "cyan", "HIBERNATE")
+                        discord_send("💤 **Hibernating** — join the server or use `!start` to wake it up.")
+                        _st.hibernating = _st.intentional_stop = True
+                        invoke_rcon("save-all"); invoke_rcon("stop")
+                else:
+                    empty_since = None
 
             # Read new log lines
             cmds,joins,leaves,auth_events,chat_lines,graceful_stop,log_pos = read_log(log_pos)
@@ -2485,6 +2618,10 @@ def main() -> None:
             write_log("Restarting after Discord request in 5s...","yellow","SERVER")
             discord_send("🔄 **Restarting** in 5s...")
             time.sleep(5)
+
+        elif _st.hibernating:
+            if not _hibernate_wait(): keep_running = False
+            else: discord_send("☀️ **Waking up** from hibernation...")
 
         elif _st.intentional_stop:
             write_log("Server stopped normally.","yellow","SERVER")
