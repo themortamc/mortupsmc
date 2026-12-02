@@ -2292,6 +2292,7 @@ def _has_crash_report(since: float) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 
 _dcmd_queue:      _queue_mod.Queue                = _queue_mod.Queue()
+_restore_pending: Dict[Tuple[int, str], float]    = {}
 _discord_send_fn: Optional[Callable[...,Any]]    = None
 _spawned_bots:    Set[str]                        = set()
 
@@ -2422,6 +2423,38 @@ def _start_discord_bot() -> None:
             if not(_st.proc and _st.proc.poll() is None): await reply("⚠️ Not running.")
             else: _dcmd_queue.put(("restart",author)); await reply("⏳ Restart queued...")
 
+        elif cmd=="backup":
+            if not _cfg["backups"].get("enabled",True): await reply("❌ Backups are disabled."); return
+            if _backup_lock.locked(): await reply("⏳ A backup is already running — I'll do this one right after.")
+            else: await reply("⏳ Backup started...")
+            fname=await loop.run_in_executor(None,new_backup,"manual",arg)
+            f=BACKUP_DIR/fname
+            await reply(f"✅ Backup done: `{fname}` ({f.stat().st_size/1_048_576:.1f} MB)" if f.is_file()
+                        else "❌ Backup failed. Check the console.")
+
+        elif cmd=="backups":
+            bl=backup_list()
+            if not bl: await reply("No backups yet."); return
+            now=time.time(); lim=_cfg["backups"].get("max_shown_in_chat",6)
+            rows=[f"`{b.name}` — {(now-b.stat().st_mtime)/3600:.1f} h ago, {b.stat().st_size/1_048_576:.1f} MB" for b in bl[:lim]]
+            more=f"\n… and {len(bl)-lim} more." if len(bl)>lim else ""
+            await reply("**Backups (newest first):**\n"+"\n".join(rows)+more+f"\nRestore: `{pfx}restore <file>`")
+
+        elif cmd=="restore":
+            parts2=arg.split(); fname=parts2[0] if parts2 else ""
+            if not fname: await reply(f"Usage: `{pfx}restore <file.7z>` — see `{pfx}backups`."); return
+            if not(_st.proc and _st.proc.poll() is None): await reply("⚠️ The SMP is not running."); return
+            if not (Path(fname).name==fname and (BACKUP_DIR/fname).is_file()):
+                await reply(f"❌ Not found: `{fname}` — see `{pfx}backups`."); return
+            confirmed = len(parts2)>1 and parts2[1].lower()=="confirm"
+            if not confirmed or time.time()-_restore_pending.pop((message.channel.id,fname),0)>60:
+                _restore_pending[(message.channel.id,fname)]=time.time()
+                await reply(f"⚠️ **Restore** puts the SMP back to `{fname}`: **everything since that backup is lost** "
+                            f"(a safety copy of the current world is made first).\n"
+                            f"To go ahead, type `{pfx}restore {fname} confirm` within 60 s."); return
+            _dcmd_queue.put((f"restore:{fname}",author))
+            await reply(f"⏳ Restoring `{fname}` — the SMP restarts in a moment...")
+
         elif cmd=="test":
             pid  =_st.proc.pid if _st.proc else "none"
             alive=_st.proc is not None and _st.proc.poll() is None
@@ -2520,9 +2553,13 @@ def _start_discord_bot() -> None:
         async def reply(t): await message.channel.send(t, allowed_mentions=discord.AllowedMentions.none())
         if not _cfg[key].get("enabled", False):
             await reply(f"❌ {label} disabled ({key}.enabled in config)."); return
-        if cmd == "status":
-            await reply(f"🧪 **{label}** `{_cfg[key].get('public_address','')}`\n"
-                        + await loop.run_in_executor(None, side_status, key))
+        if cmd == "status":   # same look as !status in the SMP channel
+            r = await loop.run_in_executor(None, side_rcon, key, "list")
+            proc = _side_procs.get(key)
+            pid = f" (PID `{proc.pid}`)" if proc and proc.poll() is None else ""
+            if r: await reply(f"✅ **{label} online**{pid}\n```{r}```")
+            elif pid: await reply(f"⚠️ **{label} starting**{pid} — RCON not ready.")
+            else: await reply(f"❌ **{label} offline**")
         elif cmd == "start": await reply("▶️ " + await loop.run_in_executor(None, side_start, key))
         elif cmd == "stop":  await reply("⏹️ " + await loop.run_in_executor(None, side_stop, key))
         elif cmd == "say" and arg:
@@ -2560,6 +2597,13 @@ def _handle_dcmd(proc: subprocess.Popen) -> None:
         discord_send("🔄 Stopping for restart..."); invoke_rcon("stop")
     elif cmd=="start":
         discord_send("⚠️ Already running.")
+    elif cmd.startswith("restore:"):
+        fname=cmd.split(":",1)[1]
+        if invoke_restore(fname, proc):
+            _st.discord_restart=True   # main loop restarts the SMP after it exits
+            discord_send(f"✅ Restore complete: `{fname}`. Starting the SMP...")
+        else:
+            discord_send(f"❌ Restore of `{fname}` cancelled (backup running or file invalid).")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
