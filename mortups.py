@@ -427,6 +427,12 @@ try:
     _raw    = _active_cfg.read_text(encoding="utf-8")
     _loaded = _parse_jsonc(_raw) if _active_cfg.suffix == ".jsonc" else json.loads(_raw)
     _cfg: Dict[str, Any] = _deep_merge(_DEFAULT_CFG, _loaded)
+    # Token and passwords live in a separate file that is never uploaded (see .gitignore)
+    _secrets_file = _SCRIPT_DIR / "mortups.secrets.jsonc"
+    if _secrets_file.is_file():
+        _active_cfg = _secrets_file
+        _cfg = _deep_merge(_cfg, _parse_jsonc(_secrets_file.read_text(encoding="utf-8")))
+        _active_cfg = _CFG_JSONC if _CFG_JSONC.is_file() else _CFG_JSON
 except Exception as _e:
     print(f"\n  [mortups] Config error ({_active_cfg.name}): {_e}")
     print("  [mortups] Check for a missing comma or quote near that line.\n")
@@ -1806,6 +1812,10 @@ def main() -> None:
     print(border); print()
 
     # ── Pre-flight checks ─────────────────────────────────────────────────────
+
+    if not _cfg["rcon"]["password"] or (dc["enabled"] and not dc.get("bot_token")):
+        write_log("[NOTICE] RCON password or Discord token missing. Put them in "
+                  "mortups.secrets.jsonc next to mortups.py (ask the server owner).", "yellow", "SETUP")
 
     jar = _prepare_server(SERVER_DIR, _sc["jar"], _sc.get("carpet", False), "Main server")
     if not jar:

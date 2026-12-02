@@ -1,0 +1,147 @@
+// mortups.jsonc — Mercury
+// Config del server. El token de Discord y las contraseñas de RCON NO van acá:
+// van en mortups.secrets.jsonc (al lado de mortups.py, nunca se sube a GitHub).
+// Lo que no está acá toma el valor por defecto de mortups.py.
+{
+  "server": {
+    "dir": "",
+    "jar": "server.jar",
+    "carpet": false,
+    "java_exe": "java",
+    "max_ram_gb": 4,
+    "min_ram_gb": 4,
+    "startup_wait_sec": 40,
+    "public_address": "45.175.41.145:25565"
+  },
+  "rcon": {
+    "port": 25575,
+    "password": ""
+  },
+  "backups": {
+    "enabled": true,
+    "dir": "",
+    "interval_min": 720,
+    "retention_days": 4,
+    "on_start": true,
+    "compression_level": 5,
+    "compression_threads": 2,
+    "max_shown_in_chat": 5,
+    "restore_countdown_sec": 15,
+    "save_all_wait_sec": 5
+  },
+  "permissions": {
+    "whitelist_players": [
+      "mortamc",
+      "LukArg",
+      "NetherMaster",
+      "Zingiber054"
+    ],
+    "help": {
+      "enabled": false,
+      "level": "everyone"
+    },
+    "backup": {
+      "enabled": false,
+      "level": "everyone"
+    },
+    "backups": {
+      "enabled": false,
+      "level": "everyone"
+    },
+    "restore": {
+      "enabled": false,
+      "level": "ops"
+    },
+    "server": {
+      "enabled": false,
+      "level": "everyone"
+    },
+    "mirror": {
+      "enabled": false,
+      "level": "everyone"
+    },
+    "replay": {
+      "enabled": false,
+      "level": "whitelist"
+    }
+  },
+  "crash_restart": {
+    "enabled": false,
+    "max_retries": 3,
+    "cooldown_sec": 10,
+    "stable_after_min": 5
+  },
+  "hibernate": {
+    "enabled": false,
+    "idle_min": 10,
+    "motd": "Sleeping - join to wake me up",
+    "wake_message": "Waking up the server... reconnect in 30 seconds."
+  },
+  "discord": {
+    "enabled": true,
+    "chat_channel_id": "1462868020048429158",
+    "channel_id": "1462941538668773631",
+    "mirror_channel_id": "1462940820951797873",
+    "cmp_channel_id": "1462856398437355755",
+    "command_prefix": "!",
+    "stop_with_backup": true,
+    "standby_when_stopped": true,
+    "bot_token": ""
+  },
+  "bridge": {
+    "enabled": true,
+    "ingame": true,
+    "joins_leaves": true
+  },
+  "mirror": {
+    "enabled": true,
+    "server_dir": "mmp",
+    "server_ram_gb": 2,
+    "server_port": 25563,
+    "rcon": {
+      "port": 25573,
+      "password": ""
+    },
+    "creative": true,
+    "auto_start": false,
+    "public_address": "45.175.41.145:25563",
+    "world_sync_enabled": true,
+    "world_sync_interval_min": 0,
+    "sync_admin": false
+  },
+  "cmp": {
+    "enabled": true,
+    "server_dir": "cmp",
+    "server_ram_gb": 2,
+    "server_port": 25562,
+    "rcon": {
+      "port": 25572,
+      "password": ""
+    },
+    "creative": true,
+    "auto_start": false,
+    "public_address": "45.175.41.145:25562"
+  },
+  "pcrc": {
+    "enabled": true,
+    "auto_restart": true,
+    "max_restarts": 3,
+    "restart_cooldown_sec": 15
+  },
+  "bot_control": {
+    "enabled": false,
+    "allowed_actions": [
+      "use",
+      "attack",
+      "jump",
+      "drop all",
+      "drop mainhand",
+      "sprint",
+      "sneak"
+    ]
+  },
+  "auto_install": {
+    "discord_py": true,
+    "pcrc_download": true
+  }
+}

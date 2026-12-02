@@ -1,7 +1,7 @@
 __pycache__/
 *.part
 # Datos privados y del server: nunca al repo
-mortups.jsonc
+mortups.secrets.jsonc
 mortups.json
 mortups_accounts.json
 *.jar

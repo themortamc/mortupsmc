@@ -7,25 +7,22 @@ Sin login, calculadora, BungeeCord, `!seed` ni `!save` (están en la branch `mai
 > **No modifica tu server.** Todo lo que toca archivos del server te avisa y te pregunta antes.
 > Carpet se arma en un jar aparte (`server-carpet.jar`) y el espejo vive en su propia carpeta.
 
-## Requisitos
+## Instalación en la PC del server (Mercury)
 
-- Python 3.8+ ([python.org](https://python.org), marcá *Add to PATH*)
-- Java 8 ([adoptium.net](https://adoptium.net))
-- 7-Zip ([7-zip.org](https://7-zip.org)) para los backups
-
-## Uso rápido
-
-1. Copiá `mortups.py` y `start.bat` en la carpeta del server (o en una carpeta vacía: te ofrece bajar el `server.jar` 1.12.2 oficial).
-2. Doble clic en `start.bat` (Linux/macOS: `python3 mortups.py`). La primera vez crea `mortups.jsonc` y se pausa.
-3. Abrí `mortups.jsonc`: está todo explicado adentro. Lo mínimo es la contraseña de RCON, que tiene que ser la misma que en `server.properties`:
+1. Instalá **Python 3.8+** ([python.org](https://python.org), marcá *Add python.exe to PATH*), **Java 8** ([adoptium.net](https://adoptium.net)) y **7-Zip** ([7-zip.org](https://7-zip.org)).
+2. Bajá esta branch: **[mortupsmc-mercury.zip](https://github.com/themortamc/mortupsmc/archive/refs/heads/mercury.zip)** y copiá `mortups.py`, `mortups.jsonc` y `start.bat` a la carpeta del SMP (donde está `server.jar`).
+3. Poné al lado el archivo **`mortups.secrets.jsonc`** que te pasa mortamc por privado (token de Discord y contraseñas RCON). Modelo: `mortups.secrets.example.jsonc`. **Nunca lo subas a GitHub.**
+4. En `server.properties` del SMP:
    ```
    enable-rcon=true
    rcon.port=25575
-   rcon.password=tuclave
+   rcon.password=<la misma de mortups.secrets.jsonc>
    ```
-4. Volvé a abrir `start.bat`. Si falta algo (jar, EULA), te pregunta en la consola.
+5. En el router abrí los puertos **25565** (SMP), **25563** (mirror) y **25562** (CMP).
+6. Doble clic en `start.bat`. La primera vez pregunta si crea el mirror (`mmp/`, copia del mundo) y el CMP (`cmp/`, superflat): respondé `s`.
+7. En Discord, en el canal de comandos del SMP, escribí `!test`.
 
-Si algo falla, la ventana **ya no se cierra sola**: queda el error en pantalla.
+**Uso diario:** `start.bat` para prender · `stop` en la consola o `!stop` en Discord para apagar (hace backup antes) · mirror y CMP se prenden con `!start` en su canal · `!sync` + `!sync confirm` recopia el SMP al mirror.
 
 ## SMP + mirror + CMP
 
