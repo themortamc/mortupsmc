@@ -1,4 +1,15 @@
-node_modules/
-.wrangler/
-.dev.vars
-.DS_Store
+__pycache__/
+*.part
+# Datos privados y del server: nunca al repo
+mortups.jsonc
+mortups.json
+mortups_accounts.json
+*.jar
+eula.txt
+server.properties
+world*/
+creative/
+backups/
+logs/
+bungee/
+pcrc/

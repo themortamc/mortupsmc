@@ -1,60 +1,66 @@
-# mortups
+# mortups v3.6
 
-Sitio estático de mortups, listo para Cloudflare Workers (static assets). Sin build ni dependencias.
+Administrador de servidores de **Minecraft 1.12.2** (Windows, Linux y macOS) hecho en Python, por mortamc.
+Corre al lado del server: backups automáticos, comandos en el chat, login, Discord, server espejo creativo, Carpet y más.
 
-```
-public/            sitio (index, terminos/, privacidad/, cookies/, img/, 404.html)
-wrangler.jsonc     configuración de Cloudflare
-```
+> **No modifica tu server.** Todo lo que toca archivos del server te avisa y te pregunta antes.
+> Carpet se arma en un jar aparte (`server-carpet.jar`) y el espejo vive en su propia carpeta.
 
-## Antes de publicar
+## Requisitos
 
-Completa los datos marcados con `[COMPLETAR]` (CUIT, domicilio y horario de atención):
+- Python 3.8+ ([python.org](https://python.org), marcá *Add to PATH*)
+- Java 8 ([adoptium.net](https://adoptium.net))
+- 7-Zip ([7-zip.org](https://7-zip.org)) para los backups
 
-```
-grep -rn "COMPLETAR" public
-```
+## Uso rápido
 
-## Probar en local
+1. Copiá `mortups.py` y `start.bat` en la carpeta del server (o en una carpeta vacía: te ofrece bajar el `server.jar` 1.12.2 oficial).
+2. Doble clic en `start.bat` (Linux/macOS: `python3 mortups.py`). La primera vez crea `mortups.jsonc` y se pausa.
+3. Abrí `mortups.jsonc`: está todo explicado adentro. Lo mínimo es la contraseña de RCON, que tiene que ser la misma que en `server.properties`:
+   ```
+   enable-rcon=true
+   rcon.port=25575
+   rcon.password=tuclave
+   ```
+4. Volvé a abrir `start.bat`. Si falta algo (jar, EULA), te pregunta en la consola.
 
-```
-npx wrangler dev
-```
+Si algo falla, la ventana **ya no se cierra sola**: queda el error en pantalla.
 
-## Subir a GitHub
+## Principal + creativo
 
-```
-git init
-git add .
-git commit -m "Sitio de mortups"
-git branch -M main
-git remote add origin https://github.com/TU_USUARIO/mortups.git
-git push -u origin main
-```
+En `mortups.jsonc`:
 
-## Deploy en Cloudflare
-
-**Opción A, desde GitHub:** Cloudflare → Workers & Pages → Create → Import a repository. Elige el repo, deja el build command vacío y usa `npx wrangler deploy` como deploy command. Cada push a `main` publica solo.
-
-**Opción B, desde la terminal:**
-
-```
-npx wrangler login
-npx wrangler deploy
+```jsonc
+"mirror": { "enabled": true }      // server_dir "creative" por defecto
 ```
 
-Para dominio propio: Workers & Pages → mortups → Settings → Domains & Routes.
+La primera vez, con tu confirmación, crea `creative/` con su jar, `server.properties` (modo creativo, puerto 25567, RCON 25576) y una **copia** del mundo principal. Arranca y se apaga junto con el principal. Para traer cambios del principal: `!mirror sync` en Discord (con `world_sync_enabled: true`).
 
-## Mantenimiento legal
+## Carpet Mod
 
-- Botón de arrepentimiento y de baja (Disposición 954/2025): al recibir una solicitud por WhatsApp, responde dentro de las 24 horas con un código de registro.
-- Si agregas analítica o píxeles (Meta, TikTok, Google), actualiza `public/cookies/index.html` y agrega un aviso de consentimiento antes de activarlos.
+`"server": { "carpet": true }` → baja el Carpet 1.12.2 de [gnembon/carpetmod112](https://github.com/gnembon/carpetmod112) y arma `server-carpet.jar` a partir del vanilla. Tu `server.jar` queda igual. Si el jar no es vanilla 1.12.2 exacto (Forge, Spigot…), avisa y no aplica Carpet.
 
-## Medición (Google, Meta, TikTok)
+## Comandos en el juego
 
-1. En `public/track.js` completá `C` con los IDs públicos (GA4 `G-…`, Ads `AW-…` y etiqueta de conversión, Meta, TikTok). Sin IDs no se carga nada ni aparece el banner.
-2. Server-side (Meta y TikTok): poné los IDs de píxel en `wrangler.jsonc` (`vars`) y los tokens como secretos:
-   `npx wrangler secret put META_TOKEN` y `npx wrangler secret put TIKTOK_TOKEN`. Para probar, `META_TEST_CODE` / `TIKTOK_TEST_CODE`.
-3. Verificá en Events Manager (Meta), Events Manager (TikTok) y GA4 DebugView que el `event_id` llega por navegador y servidor (se deduplica).
-4. Cuando tengas el dominio: `grep -rl mortups.lautaby12.workers.dev public | xargs sed -i 's#mortups.lautaby12.workers.dev#TUDOMINIO.com.ar#g'`
-5. Ventas cerradas: cada clic agrega “Ref: XXXXXX” al mensaje de WhatsApp; anotalo en tu registro de ventas para subir conversiones offline a Google/Meta/TikTok.
+| Comando | Qué hace |
+|---|---|
+| `!help` | Lista de comandos |
+| `!save` | Guarda el mundo |
+| `!backup [nombre]` | Backup manual |
+| `!backups` | Lista backups |
+| `!restore <archivo.7z>` | Restaura y reinicia (solo ops por defecto) |
+| `!server` / `!mirror` | Ir al principal / al creativo (con BungeeCord te pasa directo) |
+| `!calc <cuenta>` | Calculadora |
+| `!seed` | Semilla (solo la ves vos) |
+| `!replay start/stop/status` | Grabación con PCRC |
+| `/register <clave>` `/login <clave>` | Si el login está activo |
+
+Discord: `!status !say !start !stop !restart !mirror … !bot … !bungee … !replay …` (ver `!help`).
+
+## Funciones (todas se prenden en `mortups.jsonc`)
+
+Backups automáticos con retención · permisos por comando · login · reinicio tras crash · bot de Discord · BungeeCord · server espejo · PCRC (replays) · bots de Carpet.
+
+## Licencia
+
+MIT
