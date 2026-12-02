@@ -1,7 +1,8 @@
-# mortups v3.6
+# mortups v3.6 — edición Mercury
 
 Administrador de servidores de **Minecraft 1.12.2** (Windows, Linux y macOS) hecho en Python, por mortamc.
-Corre al lado del server: backups automáticos, comandos en el chat, login, Discord, server espejo creativo, Carpet y más.
+Versión para el server **Mercury**: SMP + mirror + CMP, chat compartido con Discord, backups, hibernación, Carpet y replays.
+Sin login, calculadora, BungeeCord, `!seed` ni `!save` (están en la branch `main`).
 
 > **No modifica tu server.** Todo lo que toca archivos del server te avisa y te pregunta antes.
 > Carpet se arma en un jar aparte (`server-carpet.jar`) y el espejo vive en su propia carpeta.
@@ -26,15 +27,36 @@ Corre al lado del server: backups automáticos, comandos en el chat, login, Disc
 
 Si algo falla, la ventana **ya no se cierra sola**: queda el error en pantalla.
 
-## Principal + creativo
+## SMP + mirror + CMP
 
-En `mortups.jsonc`:
+Un solo `mortups.py` maneja tres servers, cada uno en su carpeta y con su puerto:
+
+| Server | Qué es | Carpeta | Puerto / RCON |
+|---|---|---|---|
+| **SMP** | Mundo principal | la del server | 25565 / 25575 |
+| **Mirror** | Copia del SMP para pruebas | `mirror/` | 25567 / 25576 |
+| **CMP** | Superflat creativo vacío para pruebas | `cmp/` | 25568 / 25577 |
 
 ```jsonc
-"mirror": { "enabled": true }      // server_dir "creative" por defecto
+"mirror": { "enabled": true },
+"cmp":    { "enabled": true }
 ```
 
-La primera vez, con tu confirmación, crea `creative/` con su jar, `server.properties` (modo creativo, puerto 25567, RCON 25576) y una **copia** del mundo principal. Arranca y se apaga junto con el principal. Para traer cambios del principal: `!mirror sync` en Discord (con `world_sync_enabled: true`).
+La primera vez pregunta y arma cada carpeta (jar, `server.properties`, EULA y, en el mirror, una **copia** del mundo). Arrancan y se apagan junto con el SMP. El SMP nunca se toca.
+
+## Chat bridge y Discord
+
+- **En el juego:** los tres servers comparten el chat, con prefijo `[SMP]`, `[Mirror]` o `[CMP]`.
+- **Discord** (clic derecho en el canal → Copiar ID):
+
+| Config | Canal |
+|---|---|
+| `discord.chat_channel_id` | Chat de todos los servers. Lo que escribís ahí llega a los tres. |
+| `discord.channel_id` | Comandos del SMP (`!status` `!stop` `!backup`…) |
+| `discord.mirror_channel_id` | Comandos del mirror (`!status` `!start` `!stop` `!say` `!sync`) |
+| `discord.cmp_channel_id` | Comandos del CMP (`!status` `!start` `!stop` `!say`) |
+
+Si `chat_channel_id` es 0, cada server chatea en su propio canal.
 
 ## Carpet Mod
 
@@ -50,21 +72,19 @@ Mientras duerme, en la lista de servers aparece como *dormido*; el primero que i
 | Comando | Qué hace |
 |---|---|
 | `!help` | Lista de comandos |
-| `!save` | Guarda el mundo |
 | `!backup [nombre]` | Backup manual |
 | `!backups` | Lista backups |
 | `!restore <archivo.7z>` | Restaura y reinicia (solo ops por defecto) |
-| `!server` / `!mirror` | Ir al principal / al creativo (con BungeeCord te pasa directo) |
-| `!calc <cuenta>` | Calculadora |
-| `!seed` | Semilla (solo la ves vos) |
+| `!server` / `!mirror` | Muestra la dirección del SMP / te manda al mirror |
 | `!replay start/stop/status` | Grabación con PCRC |
-| `/trigger register set <PIN>` · `/trigger login set <PIN>` | Login (PIN numérico, nadie más lo ve) |
 
-Discord: `!status !say !start !stop !restart !mirror … !bot … !bungee … !replay …` (ver `!help`).
+En Mercury vienen todos apagados por defecto: se prenden uno por uno en `permissions` de `mortups.jsonc`.
+
+Discord (canal de comandos del SMP): `!status !say !start !stop !restart !mirror … !cmp … !bot … !replay …` (ver `!help`).
 
 ## Funciones (todas se prenden en `mortups.jsonc`)
 
-Backups automáticos con retención · permisos por comando · login con PIN · hibernación · reinicio tras crash · bot de Discord · BungeeCord · server espejo · PCRC (replays) · bots de Carpet.
+Backups automáticos con retención · permisos por comando · hibernación · reinicio tras crash · bot de Discord con chat bridge · mirror y CMP · PCRC (replays) · bots de Carpet.
 
 ## Licencia
 
