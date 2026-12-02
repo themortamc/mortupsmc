@@ -26,15 +26,36 @@ Corre al lado del server: backups automáticos, comandos en el chat, login, Disc
 
 Si algo falla, la ventana **ya no se cierra sola**: queda el error en pantalla.
 
-## Principal + creativo
+## SMP + mirror + CMP
 
-En `mortups.jsonc`:
+Un solo `mortups.py` maneja tres servers, cada uno en su carpeta y con su puerto:
+
+| Server | Qué es | Carpeta | Puerto / RCON |
+|---|---|---|---|
+| **SMP** | Mundo principal | la del server | 25565 / 25575 |
+| **Mirror** | Copia del SMP para pruebas | `mirror/` | 25567 / 25576 |
+| **CMP** | Superflat creativo vacío para pruebas | `cmp/` | 25568 / 25577 |
 
 ```jsonc
-"mirror": { "enabled": true }      // server_dir "creative" por defecto
+"mirror": { "enabled": true },
+"cmp":    { "enabled": true }
 ```
 
-La primera vez, con tu confirmación, crea `creative/` con su jar, `server.properties` (modo creativo, puerto 25567, RCON 25576) y una **copia** del mundo principal. Arranca y se apaga junto con el principal. Para traer cambios del principal: `!mirror sync` en Discord (con `world_sync_enabled: true`).
+La primera vez pregunta y arma cada carpeta (jar, `server.properties`, EULA y, en el mirror, una **copia** del mundo). Arrancan y se apagan junto con el SMP. El SMP nunca se toca.
+
+## Chat bridge y Discord
+
+- **En el juego:** los tres servers comparten el chat, con prefijo `[SMP]`, `[Mirror]` o `[CMP]`.
+- **Discord** (clic derecho en el canal → Copiar ID):
+
+| Config | Canal |
+|---|---|
+| `discord.chat_channel_id` | Chat de todos los servers. Lo que escribís ahí llega a los tres. |
+| `discord.channel_id` | Comandos del SMP (`!status` `!stop` `!backup`…) |
+| `discord.mirror_channel_id` | Comandos del mirror (`!status` `!start` `!stop` `!say` `!sync`) |
+| `discord.cmp_channel_id` | Comandos del CMP (`!status` `!start` `!stop` `!say`) |
+
+Si `chat_channel_id` es 0, cada server chatea en su propio canal.
 
 ## Carpet Mod
 

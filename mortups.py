@@ -273,6 +273,9 @@ _DEFAULT_JSONC = r"""{
     "enabled": false,
     "bot_token": "",
     "channel_id": 0,
+    "chat_channel_id": 0,            // Shared chat of all servers (0 = per-server channels)
+    "mirror_channel_id": 0,          // Mirror commands channel (0 = none)
+    "cmp_channel_id": 0,             // CMP commands channel    (0 = none)
     "command_prefix": "!",
     "stop_with_backup": true,
     "standby_when_stopped": true
@@ -364,10 +367,10 @@ _DEFAULT_JSONC = r"""{
   // In-game:  !mirror  (shows address or transfers via BungeeCord)
   // Discord:  !mirror status / sync / start / stop
   //
-  // MAIN + CREATIVE (automatic):  set enabled = true and leave server_dir as
-  // "creative".  On first run mortups asks before creating creative/ with its
-  // own jar (+ Carpet if server.carpet), eula.txt, server.properties
-  // (creative mode, port, RCON) and a COPY of the main world.
+  // Automatic setup:  set enabled = true.  On first run mortups asks before
+  // creating mirror/ with its own jar (+ Carpet if server.carpet), eula.txt,
+  // server.properties (port, RCON, creative if "creative") and a COPY of the
+  // main world.  !mirror sync (Discord) refreshes the copy.
   // It never writes inside your main server folder, and never overwrites
   // files that already exist in the mirror folder.
   //
@@ -378,7 +381,7 @@ _DEFAULT_JSONC = r"""{
       "port": 25576,
       "password": "mirrorpassword"
     },
-    "server_dir": "creative",  // Relative = next to mortups.py.  Blank if you manage the mirror yourself
+    "server_dir": "mirror",    // Relative = next to mortups.py.  Blank if you manage the mirror yourself
     "server_jar": "server.jar",
     "server_java_exe": "java",
     "server_ram_gb": 2,
@@ -386,14 +389,53 @@ _DEFAULT_JSONC = r"""{
     "creative":   true,        // Auto-setup: gamemode=1 + force-gamemode
     "auto_start": true,        // Start the mirror together with the main server
     "public_address": "your-mirror-ip:25567",
-    "sync_chat":   true,
-    "sync_joins":  true,
-    "sync_leaves": true,
     "sync_admin":  false,
     "world_sync_enabled": false,
     "world_sync_interval_min": 0,  // 0 = manual only via !mirror sync
     "world_folders": ["world", "world_nether", "world_the_end"],
     "prefix": "[Main]"
+  },
+
+
+  // ── CMP (creative test server) ──────────────────────────────────────────────
+  //
+  // Empty SUPERFLAT creative world for testing.  Same automatic setup as the
+  // mirror (asks first, own folder, never touches the SMP) but no world copy.
+  // Discord:  !cmp status / start / stop
+  //
+  "cmp": {
+    "enabled": false,
+    "rcon": {
+      "host": "127.0.0.1",
+      "port": 25577,
+      "password": "cmppassword"
+    },
+    "server_dir": "cmp",       // Relative = next to mortups.py
+    "server_jar": "server.jar",
+    "server_java_exe": "java",
+    "server_ram_gb": 2,
+    "server_port": 25568,
+    "creative":   true,
+    "auto_start": true,
+    "public_address": "your-ip:25568"
+  },
+
+
+  // ── CHAT BRIDGE ─────────────────────────────────────────────────────────────
+  //
+  // SMP, mirror and CMP share their chat in game ("[SMP] <player> hi").
+  // Discord channels (right-click the channel -> Copy ID):
+  //   discord.chat_channel_id    ONE chat for all servers ("[CMP] Ana: hi");
+  //                              what you write there reaches every server.
+  //                              0 = each server chats in its own channel below.
+  //   discord.channel_id         SMP commands  (!status !stop !backup ...)
+  //   discord.mirror_channel_id  mirror commands (!status !start !stop !say !sync)
+  //   discord.cmp_channel_id     CMP commands    (!status !start !stop !say)
+  //
+  "bridge": {
+    "enabled": true,
+    "ingame": true,          // Share chat between SMP / mirror / CMP
+    "joins_leaves": true     // Also announce joins and leaves
   },
 
 
@@ -751,55 +793,73 @@ def _prepare_server(sdir: Path, jar: str, carpet: bool, label: str) -> Optional[
     return jp.name if _ensure_eula(sdir) else None
 
 
-def _mirror_dir() -> Optional[Path]:
-    sd = _cfg["mirror"].get("server_dir", "")
+_SERVER_NAMES  = {"smp": "SMP", "mirror": "Mirror", "cmp": "CMP"}
+_SERVER_COLORS = {"smp": "gold", "mirror": "aqua", "cmp": "light_purple"}
+_SIDES         = ("mirror", "cmp")
+
+
+def _side_dir(key: str) -> Optional[Path]:
+    sd = _cfg[key].get("server_dir", "")
     if not sd: return None
     p = Path(sd)
     return p if p.is_absolute() else (_SCRIPT_DIR / p)
 
 
-def _setup_mirror() -> bool:
-    """First-run setup of the creative mirror.  Only creates NEW files in its own folder."""
-    mc = _cfg["mirror"]; md = _mirror_dir()
+def _mirror_dir() -> Optional[Path]:
+    return _side_dir("mirror")
+
+
+def _setup_side(key: str) -> bool:
+    """
+    First-run setup of the mirror (copy of the SMP) or the CMP (empty superflat).
+    Only creates NEW files inside its own folder.
+    """
+    mc = _cfg[key]; md = _side_dir(key); label = _SERVER_NAMES[key]
     if not md: return True
     if md.resolve() == SERVER_DIR.resolve():
-        write_log("mirror.server_dir is the main server folder — refusing to touch it.", "red", "MIRROR")
+        write_log(f"{key}.server_dir is the main server folder — refusing to touch it.", "red", "SETUP")
         return False
 
     first = not (md / "server.properties").is_file()
     if first:
-        write_log(f"[NOTICE] Creative mirror not set up yet: {md}", "yellow", "MIRROR")
-        if not _ask(f"Create the creative server in {md} (copy of the main world)?", True):
-            write_log("Mirror setup skipped. Set mirror.enabled=false to stop this question.", "yellow", "MIRROR")
+        what = "a COPY of the main world" if key == "mirror" else "an empty superflat creative world"
+        write_log(f"[NOTICE] {label} server not set up yet: {md}", "yellow", "SETUP")
+        if not _ask(f"Create the {label} server in {md} ({what})?", True):
+            write_log(f"{label} setup skipped. Set {key}.enabled=false to stop this question.", "yellow", "SETUP")
             return False
 
     md.mkdir(parents=True, exist_ok=True)
     if not (md / "eula.txt").is_file() and (SERVER_DIR / "eula.txt").is_file() \
             and "eula=true" in (SERVER_DIR / "eula.txt").read_text(errors="replace").replace(" ", "").lower():
         shutil.copy2(SERVER_DIR / "eula.txt", md / "eula.txt")
-        write_log("EULA already accepted on the main server — reused for the mirror.", "darkgray", "MIRROR")
-    jar = _prepare_server(md, mc.get("server_jar", "server.jar"), _sc.get("carpet", False), "Mirror")
+        write_log(f"EULA already accepted on the main server — reused for the {label}.", "darkgray", "SETUP")
+    jar = _prepare_server(md, mc.get("server_jar", "server.jar"), _sc.get("carpet", False), label)
     if not jar: return False
     mc["server_jar"] = jar
 
     if first:
+        creative = mc.get("creative", True)
         props = {
             "server-port": mc.get("server_port", 25567),
             "enable-rcon": "true",
             "rcon.port": mc["rcon"]["port"],
             "rcon.password": mc["rcon"]["password"],
-            "gamemode": 1 if mc.get("creative", True) else 0,
-            "force-gamemode": "true" if mc.get("creative", True) else "false",
-            "motd": "Creative mirror - mortups",
+            "gamemode": 1 if creative else 0,
+            "force-gamemode": "true" if creative else "false",
+            "motd": f"{label} - mortups",
         }
+        if key == "cmp":
+            props.update({"level-type": "FLAT", "generate-structures": "false",
+                          "spawn-monsters": "false", "spawn-animals": "false", "spawn-npcs": "false"})
         (md / "server.properties").write_text(
             "".join(f"{k}={v}\n" for k, v in props.items()), encoding="utf-8")
-        write_log(f"Wrote {md/'server.properties'} (port {props['server-port']}, RCON {props['rcon.port']}).", "green", "MIRROR")
-        for folder in mc.get("world_folders", ["world"]):
-            src, dst = SERVER_DIR / folder, md / folder
-            if src.is_dir() and not dst.exists():
-                shutil.copytree(str(src), str(dst))
-                write_log(f"Copied {folder} -> mirror (main world untouched).", "green", "MIRROR")
+        write_log(f"Wrote {md/'server.properties'} (port {props['server-port']}, RCON {props['rcon.port']}).", "green", "SETUP")
+        if key == "mirror":
+            for folder in mc.get("world_folders", ["world"]):
+                src, dst = SERVER_DIR / folder, md / folder
+                if src.is_dir() and not dst.exists():
+                    shutil.copytree(str(src), str(dst))
+                    write_log(f"Copied {folder} -> mirror (main world untouched).", "green", "SETUP")
     return True
 
 
@@ -1067,7 +1127,7 @@ _RE_JOIN  = re.compile(r"\[Server thread/INFO\][^:]*: (\w+) joined the game")
 _RE_LEAVE = re.compile(r"\[Server thread/INFO\][^:]*: (\w+) left the game")
 
 
-def read_log(pos: int) -> Tuple[List,List,List,List,List,bool,int]:
+def read_log(pos: int, log_file: Optional[Path] = None) -> Tuple[List,List,List,List,List,bool,int]:
     """
     Returns: (cmds, joins, leaves, auth_events, chat_lines, graceful_stop, new_pos)
       cmds       : [(player, command, arg), ...]
@@ -1077,11 +1137,12 @@ def read_log(pos: int) -> Tuple[List,List,List,List,List,bool,int]:
     cmds: List=[]; joins: List=[]; leaves: List=[]; auth: List=[]; chat: List=[]
     graceful_stop = False
 
-    if not LOG_FILE.is_file():
+    lf = log_file or LOG_FILE
+    if not lf.is_file():
         return cmds, joins, leaves, auth, chat, graceful_stop, pos
 
     try:
-        with open(LOG_FILE, "rb") as f:
+        with open(lf, "rb") as f:
             if f.seek(0,2) < pos: pos=0
             f.seek(pos); data=f.read()
         nl = data.rfind(b"\n")
@@ -1511,55 +1572,64 @@ def _safe_calc(expr: str) -> str:
 #  MIRROR SERVER
 # ─────────────────────────────────────────────────────────────────────────────
 
-_mirror_proc: Optional[subprocess.Popen] = None
+_side_procs:   Dict[str, Optional[subprocess.Popen]] = {k: None for k in _SIDES}
+_side_log_pos: Dict[str, int]   = {k: 0 for k in _SIDES}
+_side_started: Dict[str, float] = {k: 0.0 for k in _SIDES}
 
 
-def _mirror_chat(player: str, msg: str) -> None:
-    mc=_cfg["mirror"]
-    if mc["enabled"] and mc.get("sync_chat",True):
-        invoke_mirror_rcon(f"say {mc.get('prefix','[Main]')} <{player}> {msg}")
+def side_rcon(key: str, cmd: str) -> str:
+    r = _cfg[key]["rcon"]
+    return _rcon_to(r["host"], r["port"], r["password"], cmd)
 
 
-def _mirror_join(player: str) -> None:
-    mc=_cfg["mirror"]
-    if mc["enabled"] and mc.get("sync_joins",True):
-        invoke_mirror_rcon(f"say {mc.get('prefix','[Main]')} {player} joined the game")
+def side_running(key: str) -> bool:
+    p = _side_procs.get(key)
+    return p is not None and p.poll() is None
 
 
-def _mirror_leave(player: str) -> None:
-    mc=_cfg["mirror"]
-    if mc["enabled"] and mc.get("sync_leaves",True):
-        invoke_mirror_rcon(f"say {mc.get('prefix','[Main]')} {player} left the game")
+def side_start(key: str) -> str:
+    mc = _cfg[key]; sdp = _side_dir(key); label = _SERVER_NAMES[key]
+    if not sdp: return f"{key}.server_dir is not configured."
+    jar = mc.get("server_jar", "server.jar")
+    if not (sdp/jar).is_file(): return f"{label} jar not found: {sdp/jar}"
+    if side_running(key): return f"{label} already running."
+    ram = mc.get("server_ram_gb", 2); java = mc.get("server_java_exe", "java")
+    try:
+        # Own console: output goes to its logs/latest.log, and it doesn't steal the manager's keyboard.
+        _side_procs[key] = subprocess.Popen(
+            [java, f"-Xmx{ram}G", f"-Xms{ram}G", "-jar", jar, "nogui"], cwd=str(sdp),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return f"Could not start {label} ({java}): {e}"
+    _side_log_pos[key] = 0; _side_started[key] = time.time()
+    write_log(f"{label} started (PID {_side_procs[key].pid}).", "blue", "MIRROR")
+    return f"{label} started (PID {_side_procs[key].pid})."
+
+
+def side_stop(key: str) -> str:
+    side_rcon(key, "stop")
+    p = _side_procs.get(key)
+    if p:
+        try: p.wait(timeout=30)
+        except subprocess.TimeoutExpired: p.kill(); p.wait()
+        _side_procs[key] = None
+    return f"{_SERVER_NAMES[key]} stopped."
+
+
+def side_status(key: str) -> str:
+    r = side_rcon(key, "list"); label = _SERVER_NAMES[key]
+    return f"{label} online. {r}" if r else f"{label} offline or RCON unreachable."
+
+
+def mirror_start()  -> str: return side_start("mirror")
+def mirror_stop()   -> str: return side_stop("mirror")
+def mirror_status() -> str: return side_status("mirror")
 
 
 def _mirror_admin(msg: str) -> None:
     mc=_cfg["mirror"]
     if mc["enabled"] and mc.get("sync_admin",False):
         invoke_mirror_rcon(f"say {mc.get('prefix','[Main]')} [Admin] {msg}")
-
-
-def mirror_start() -> str:
-    global _mirror_proc
-    mc=_cfg["mirror"]; sdp=_mirror_dir()
-    if not sdp: return "mirror.server_dir is not configured."
-    jar=mc.get("server_jar","server.jar")
-    if not (sdp/jar).is_file(): return f"Mirror jar not found: {sdp/jar}"
-    if _mirror_proc and _mirror_proc.poll() is None: return "Mirror already running."
-    ram=mc.get("server_ram_gb",2); java=mc.get("server_java_exe","java")
-    try: _mirror_proc=subprocess.Popen([java,f"-Xmx{ram}G",f"-Xms{ram}G","-jar",jar,"nogui"],cwd=str(sdp))
-    except OSError as e: return f"Could not start mirror ({java}): {e}"
-    write_log(f"Mirror started (PID {_mirror_proc.pid}).", "blue", "MIRROR")
-    return f"Mirror started (PID {_mirror_proc.pid})."
-
-
-def mirror_stop() -> str:
-    global _mirror_proc
-    invoke_mirror_rcon("stop")
-    if _mirror_proc:
-        try: _mirror_proc.wait(timeout=30)
-        except subprocess.TimeoutExpired: _mirror_proc.kill()
-        _mirror_proc=None
-    return "Mirror stopped."
 
 
 def mirror_sync_world() -> str:
@@ -1571,7 +1641,7 @@ def mirror_sync_world() -> str:
     if not mirror_dir.is_dir(): return f"Mirror directory not found: {mirror_dir}"
     write_log("World sync: saving main server...", "cyan", "MIRROR")
     invoke_rcon("save-all"); time.sleep(3)
-    was_running = _mirror_proc is not None and _mirror_proc.poll() is None
+    was_running = side_running("mirror")
     if was_running: mirror_stop(); time.sleep(5)
     folders=mc.get("world_folders",["world","world_nether","world_the_end"])
     copied=[]
@@ -1585,9 +1655,53 @@ def mirror_sync_world() -> str:
     return f"World sync done. Copied: {', '.join(copied) or 'none'}."
 
 
-def mirror_status() -> str:
-    r=invoke_mirror_rcon("list")
-    return f"Mirror online. {r}" if r else "Mirror offline or RCON unreachable."
+# ─────────────────────────────────────────────────────────────────────────────
+#  CHAT BRIDGE  —  SMP ⇄ mirror ⇄ CMP in game, and each one ⇄ its Discord channel
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _server_rcon(key: str, cmd: str) -> str:
+    return invoke_rcon(cmd) if key == "smp" else side_rcon(key, cmd)
+
+
+def _server_up(key: str) -> bool:
+    return (_st.proc is not None and _st.proc.poll() is None) if key == "smp" else side_running(key)
+
+
+def _tellraw(key: str, tag: str, color: str, text: str) -> None:
+    # tellraw + json.dumps: the player's text can't break out of the command
+    _server_rcon(key, "tellraw @a " + json.dumps(
+        ["", {"text": f"[{tag}] ", "color": color}, {"text": text, "color": "white"}]))
+
+
+def _md(text: str) -> str:
+    """Escape Discord markdown so player text is shown literally."""
+    return re.sub(r"([\\*_~`|>])", r"\\\1", text)
+
+
+def bridge_out(key: str, chats: List, joins: List, leaves: List) -> None:
+    br = _cfg["bridge"]
+    if not br.get("enabled", True): return
+    name = _SERVER_NAMES[key]
+    msgs = [(f"<{p}> {m}", f"**{_md(p)}**: {_md(m)}") for p, m in chats]
+    if br.get("joins_leaves", True):
+        msgs += [(f"{p} joined", f"➕ **{_md(p)}** joined {name}") for p in joins]
+        msgs += [(f"{p} left",   f"➖ **{_md(p)}** left {name}")   for p in leaves]
+    for game_text, discord_text in msgs:
+        if br.get("ingame", True):
+            for other in ("smp",) + _SIDES:
+                if other != key and (other == "smp" or _cfg[other].get("enabled", False)) and _server_up(other):
+                    _tellraw(other, name, _SERVER_COLORS[key], game_text)
+        discord_send(discord_text, key, chat=True)
+
+
+def bridge_poll_sides() -> None:
+    """Read the mirror/CMP logs and forward their chat."""
+    for key in _SIDES:
+        if not (_cfg[key].get("enabled", False) and side_running(key)): continue
+        if time.time() - _side_started[key] < 15: continue   # wait until it rotated its old latest.log
+        lf = _side_dir(key) / "logs" / "latest.log"
+        _, joins, leaves, _, chats, _, _side_log_pos[key] = read_log(_side_log_pos[key], lf)
+        bridge_out(key, chats, joins, leaves)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1920,6 +2034,8 @@ def _discord_help() -> str:
     if bu.get("enabled",False):
         parts += ["\n**BungeeCord**",
                   f"`{pfx}bungee start / stop / status`"]
+    if _cfg["cmp"].get("enabled",False):
+        parts += ["\n**CMP**", f"`{pfx}cmp status / start / stop`"]
     if pcrc.get("enabled",False):
         parts += ["\n**PCRC (Replay)**",
                   f"`{pfx}replay start / stop / status`"]
@@ -2062,13 +2178,14 @@ def _has_crash_report(since: float) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 
 _dcmd_queue:      _queue_mod.Queue                = _queue_mod.Queue()
-_discord_send_fn: Optional[Callable[[str],None]]  = None
+_discord_send_fn: Optional[Callable[...,Any]]    = None
 _spawned_bots:    Set[str]                        = set()
 
 
-def discord_send(msg: str) -> None:
+def discord_send(msg: str, key: str = "smp", chat: bool = False) -> None:
+    """key = which server (smp / mirror / cmp).  chat=True: bridge message."""
     if _discord_send_fn:
-        try: _discord_send_fn(msg)
+        try: _discord_send_fn(msg, key, chat)
         except Exception: pass
 
 
@@ -2083,8 +2200,13 @@ def _start_discord_bot() -> None:
     import discord, asyncio as _aio
 
     token = dcfg.get("bot_token","")
-    try: cid = int(dcfg.get("channel_id") or 0)
-    except (TypeError, ValueError): cid = 0
+    def _cid(name: str) -> int:
+        try: return int(dcfg.get(name) or 0)
+        except (TypeError, ValueError): return 0
+    cid   = _cid("channel_id")
+    chans = {"smp": cid, "mirror": _cid("mirror_channel_id"), "cmp": _cid("cmp_channel_id")}
+    chan_key = {v: k for k, v in chans.items() if v}
+    chat_cid = _cid("chat_channel_id")
     pfx   = dcfg.get("command_prefix","!")
     bc    = _cfg["bot_control"]
 
@@ -2099,19 +2221,38 @@ def _start_discord_bot() -> None:
     async def on_ready():
         global _discord_send_fn
         loop = _aio.get_running_loop()
-        async def _send(m):
-            ch=bot.get_channel(cid)
-            if ch: await ch.send(m)
-        _discord_send_fn = lambda m: _aio.run_coroutine_threadsafe(_send(m), loop)
+        async def _send(m, key, chat):
+            if chat and chat_cid:
+                target, m = chat_cid, f"`[{_SERVER_NAMES[key]}]` {m}"
+            else:
+                target = chans.get(key) or 0
+            ch=bot.get_channel(target)
+            if ch: await ch.send(m, allowed_mentions=discord.AllowedMentions.none())
+        _discord_send_fn = lambda m, key="smp", chat=False: _aio.run_coroutine_threadsafe(_send(m, key, chat), loop)
         write_log(f"Discord bot ready: {bot.user}", "green", "DISCORD")
         ch=bot.get_channel(cid)
         if ch: await ch.send(f"✅ **mortups v{_VERSION}** online.")
 
     @bot.event
     async def on_message(message):
-        if message.author.bot or message.channel.id != cid: return
+        key     = chan_key.get(message.channel.id)
+        is_chat = bool(chat_cid) and message.channel.id == chat_cid
+        if message.author.bot or not (key or is_chat): return
         content = message.content.strip()
-        if not content.startswith(pfx): return
+        if not content.startswith(pfx) or is_chat:
+            # Chat bridge: shared chat -> every server; own channel -> that server
+            if content and _cfg["bridge"].get("enabled", True) and (is_chat or not chat_cid):
+                targets = [k for k in ("smp",) + _SIDES
+                           if (k == "smp" or _cfg[k].get("enabled", False)) and _server_up(k)] \
+                          if is_chat else [key]
+                text = f"<{message.author.display_name}> {content[:200]}"
+                for t in targets:
+                    if _server_up(t):
+                        await _aio.get_running_loop().run_in_executor(None, _tellraw, t, "Discord", "blue", text)
+            return
+        if key in _SIDES:
+            await _side_command(message, key, content[len(pfx):])
+            return
 
         parts = content[len(pfx):].split(None,1)
         cmd   = parts[0].lower() if parts else ""
@@ -2204,6 +2345,17 @@ def _start_discord_bot() -> None:
                 ms=await loop.run_in_executor(None,mirror_status)
                 await reply(f"🪞 **Mirror**: `{addr}`\n{ms}\n`!mirror status/sync/start/stop`")
 
+        elif cmd=="cmp":
+            if not _cfg["cmp"]["enabled"]:
+                await reply("❌ CMP disabled (cmp.enabled in config)."); return
+            sub=arg.strip().lower()
+            if sub=="start":  r=await loop.run_in_executor(None,side_start,"cmp"); await reply(f"▶️ {r}")
+            elif sub=="stop": r=await loop.run_in_executor(None,side_stop,"cmp");  await reply(f"⏹️ {r}")
+            else:
+                addr=_cfg["cmp"].get("public_address","not configured")
+                r=await loop.run_in_executor(None,side_status,"cmp")
+                await reply(f"🧪 **CMP**: `{addr}`\n{r}\n`!cmp status/start/stop`")
+
         elif cmd=="bot":
             if not bc.get("enabled",False):
                 await reply("❌ Bot control disabled."); return
@@ -2226,6 +2378,32 @@ def _start_discord_bot() -> None:
                     await reply(f"✅ `{bname}` → `{action}`"+(f"\n```{r}```" if r else ""))
             else:
                 await reply("Usage: `!bot list / spawn <n> / kill <n> / action <n> <a>`")
+
+    async def _side_command(message, key: str, text: str) -> None:
+        """!help !status !start !stop !say (and !sync for the mirror) in that server's channel."""
+        parts = text.split(None, 1)
+        cmd   = parts[0].lower() if parts else ""
+        arg   = parts[1].strip() if len(parts) > 1 else ""
+        label = _SERVER_NAMES[key]
+        loop  = _aio.get_running_loop()
+        async def reply(t): await message.channel.send(t, allowed_mentions=discord.AllowedMentions.none())
+        if not _cfg[key].get("enabled", False):
+            await reply(f"❌ {label} disabled ({key}.enabled in config)."); return
+        if cmd == "status":
+            await reply(f"🧪 **{label}** `{_cfg[key].get('public_address','')}`\n"
+                        + await loop.run_in_executor(None, side_status, key))
+        elif cmd == "start": await reply("▶️ " + await loop.run_in_executor(None, side_start, key))
+        elif cmd == "stop":  await reply("⏹️ " + await loop.run_in_executor(None, side_stop, key))
+        elif cmd == "say" and arg:
+            await loop.run_in_executor(None, _tellraw, key, "Discord", "blue",
+                                       f"<{message.author.display_name}> {arg[:200]}")
+            await reply("✅ Sent.")
+        elif cmd == "sync" and key == "mirror":
+            await reply("⏳ Copying the SMP world to the mirror...")
+            await reply("🪞 " + await loop.run_in_executor(None, mirror_sync_world))
+        else:
+            await reply(f"**{label} commands:** `{pfx}status` `{pfx}start` `{pfx}stop` `{pfx}say <msg>`"
+                        + (f" `{pfx}sync`" if key == "mirror" else ""))
 
     def _run():
         try: bot.run(token, log_handler=None)
@@ -2290,6 +2468,8 @@ def main() -> None:
     row(f"  Login     : {'enabled' if lg['enabled'] else 'disabled'}")
     row(f"  Crash rst : {'enabled  max='+str(cr['max_retries']) if cr['enabled'] else 'disabled'}")
     row(f"  Mirror    : {'enabled' if mr['enabled'] else 'disabled'}")
+    row(f"  CMP       : {'enabled (superflat creative)' if _cfg['cmp']['enabled'] else 'disabled'}")
+    row(f"  Bridge    : {'on' if _cfg['bridge']['enabled'] else 'off'}{'  + in-game' if _cfg['bridge']['enabled'] and _cfg['bridge']['ingame'] else ''}")
     row(f"  BungeeCord: {'enabled' if bu['enabled'] else 'disabled'}")
     row(f"  Hibernate : {'after '+str(_cfg['hibernate']['idle_min'])+' min empty' if _cfg['hibernate']['enabled'] else 'disabled'}")
     row(f"  Discord   : {'enabled' if dc['enabled'] else 'disabled'}")
@@ -2305,9 +2485,10 @@ def main() -> None:
         sys.exit(1)
     JAVA_ARGS[JAVA_ARGS.index("-jar")+1] = jar
 
-    if mr.get("enabled",False) and _mirror_dir() and not _setup_mirror():
-        write_log("Mirror disabled for this session.", "yellow","MIRROR")
-        mr["enabled"] = False
+    for key in _SIDES:
+        if _cfg[key].get("enabled",False) and _side_dir(key) and not _setup_side(key):
+            write_log(f"{_SERVER_NAMES[key]} disabled for this session.", "yellow","SETUP")
+            _cfg[key]["enabled"] = False
 
     if not SEVEN_ZIP:
         found=_auto_install_7zip()
@@ -2350,8 +2531,9 @@ def main() -> None:
 
     _start_discord_bot()
 
-    if mr.get("enabled",False) and mr.get("auto_start",True) and _mirror_dir():
-        write_log(f"Mirror: {mirror_start()}", "blue","MIRROR")
+    for key in _SIDES:
+        if _cfg[key].get("enabled",False) and _cfg[key].get("auto_start",True) and _side_dir(key):
+            write_log(f"{_SERVER_NAMES[key]}: {side_start(key)}", "blue","MIRROR")
 
     # Mirror world sync schedule
     sync_min = mr.get("world_sync_interval_min",0)
@@ -2362,7 +2544,7 @@ def main() -> None:
     )
 
     # Poll interval: 0.5 s when login is enabled (rapid tp-back), 10 s otherwise
-    poll_sec = 0.5 if lg["enabled"] else 10
+    poll_sec = 0.5 if _cfg.get("login",{}).get("enabled") else (2 if _cfg["bridge"]["enabled"] else 10)
 
     keep_running          = True
     restart_after_restore = False
@@ -2459,10 +2641,9 @@ def main() -> None:
                 _st.intentional_stop=True
                 write_log("Graceful stop detected in log.","darkgray","SERVER")
 
-            # Mirror: forward chat, joins, leaves
-            for p in joins:    _mirror_join(p)
-            for p in leaves:   _mirror_leave(p)
-            for p,m in chat_lines: _mirror_chat(p,m)
+            # Chat bridge: SMP -> mirror/CMP/Discord, and mirror/CMP -> the rest
+            bridge_out("smp", chat_lines, joins, leaves)
+            bridge_poll_sides()
 
             # Auth events (login system)
             process_auth_events(joins,leaves,auth_events,log_pos)
@@ -2670,8 +2851,8 @@ def main() -> None:
             discord_send("🔴 **Server stopped unexpectedly.**")
             keep_running=False
 
-    if _mirror_proc and _mirror_proc.poll() is None:
-        write_log(f"Mirror: {mirror_stop()}", "blue","MIRROR")
+    for key in _SIDES:
+        if side_running(key): write_log(f"{_SERVER_NAMES[key]}: {side_stop(key)}", "blue","MIRROR")
     if bu.get("enabled",False) and _bungee.is_alive(): _bungee.stop()
     if _pcrc.is_alive(): _pcrc.stop()
     print()
