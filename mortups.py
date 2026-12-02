@@ -15,8 +15,7 @@
 # =============================================================================
 
 import os, sys, re, json, shutil, socket, struct, subprocess
-import time, signal, platform, threading, hashlib, secrets, gzip, operator
-import ast as _ast_mod
+import time, signal, platform, threading, hashlib
 import queue as _queue_mod
 from pathlib import Path
 from datetime import datetime
@@ -89,7 +88,6 @@ _DEFAULT_JSONC = r"""{
   //                  macOS  : brew install p7zip
   //    discord.py    auto-installed via pip when Discord is enabled
   //    PCRC.pyz      auto-downloaded when PCRC is enabled
-  //    BungeeCord    auto-downloaded when bungee is enabled
   //
   //  IN-GAME COMMANDS  (type !help for the full list):
   //    !help                Show available commands
@@ -97,20 +95,16 @@ _DEFAULT_JSONC = r"""{
   //    !backup [name]       Create a backup
   //    !backups             List backups in chat
   //    !restore <file>      Restore from backup and restart
-  //    !server              Transfer to main server  (BungeeCord)
-  //    !mirror              Transfer to mirror server (BungeeCord)
-  //    !calc <expr>         In-game calculator
+  //    !server              Show the main server address
+  //    !mirror              Show the mirror address (kicks you to switch)
   //    !seed                Show world seed (private, only visible to you)
   //    !replay start/stop/status   Control PCRC recorder
-  //    /trigger register set <PIN>   Create account (only you see it)
-  //    /trigger login set <PIN>      Log in         (only you see it)
   //
   //  DISCORD COMMANDS  (!help in Discord for the full list):
   //    !help  !status  !say  !start  !stop  !restart  !test
   //    !replay start/stop/status
   //    !mirror status/sync/start/stop
   //    !bot list/spawn/kill/action
-  //    !bungee start/stop/status
   // ===========================================================================
 
 
@@ -156,12 +150,12 @@ _DEFAULT_JSONC = r"""{
     // Blank = SERVER_DIR/backups
     "dir": "",
 
-    "interval_min": 30,
-    "retention_days": 3,
-    "on_start": false,           // Create backup on every server start
+    "interval_min": 720,
+    "retention_days": 4,
+    "on_start": true,            // Create backup on every server start
     "compression_level": 5,      // 1 = fastest / 9 = smallest
     "compression_threads": 2,
-    "max_shown_in_chat": 6,      // Max backups shown when typing !backups
+    "max_shown_in_chat": 5,      // Max backups shown when typing !backups
     "restore_countdown_sec": 15, // Countdown before a restore starts
 
     "exclusions": [
@@ -191,44 +185,15 @@ _DEFAULT_JSONC = r"""{
   "permissions": {
     "whitelist_players": ["mortamc"],  // Used when level = "whitelist"
 
-    "save":    { "enabled": true,  "level": "everyone" },
-    "backup":  { "enabled": true,  "level": "everyone" },
-    "backups": { "enabled": true,  "level": "everyone" },
-    "restore": { "enabled": true,  "level": "ops"      },
-    "help":    { "enabled": true,  "level": "everyone" },
-    "server":  { "enabled": true,  "level": "everyone" },
-    "mirror":  { "enabled": true,  "level": "everyone" },
-    "calc":    { "enabled": true,  "level": "everyone" },
-    "seed":    { "enabled": true,  "level": "everyone" },
-    "replay":  { "enabled": true,  "level": "ops"      }
-  },
-
-
-  // ── LOGIN SYSTEM ────────────────────────────────────────────────────────────
-  //
-  // Players are frozen in place (spectator + blindness) at their last
-  // disconnection position until they authenticate.
-  // No teleport happens — Minecraft already restores the player to their
-  // last position on reconnect.  mortups simply freezes them THERE.
-  //
-  // Authentication uses the vanilla /trigger command (no OP needed, nobody
-  // else sees it).  The password is a NUMERIC PIN (1-9 digits, not 0):
-  //   /trigger register set 4821     then next time    /trigger login set 4821
-  //
-  // IMPORTANT — add this to server.properties to prevent the survival window
-  // before mortups reacts (mortups also does this automatically):
-  //   gamemode=3
-  //
-  // mortups will attempt to set gamemode=3 in server.properties automatically
-  // when login is enabled.  You must RESTART the server after this change.
-  //
-  // Accounts are stored in mortups_accounts.json (SHA-256 + salt, never plaintext).
-  //
-  "login": {
-    "enabled": false,
-    "blindness": true,       // Prevent players from seeing surroundings
-    "max_attempts": 5,       // Kick after this many wrong passwords (0 = unlimited)
-    "kick_message": "Too many failed login attempts."
+    "save":    { "enabled": false, "level": "everyone" },
+    "backup":  { "enabled": false, "level": "everyone" },
+    "backups": { "enabled": false, "level": "everyone" },
+    "restore": { "enabled": false, "level": "ops"      },
+    "help":    { "enabled": false, "level": "everyone" },
+    "server":  { "enabled": false, "level": "everyone" },
+    "mirror":  { "enabled": false, "level": "everyone" },
+    "seed":    { "enabled": false, "level": "everyone" },
+    "replay":  { "enabled": false, "level": "ops"      }
   },
 
 
@@ -270,53 +235,12 @@ _DEFAULT_JSONC = r"""{
   //   5. Paste Bot Token into bot_token, right-click channel -> Copy ID into channel_id
   //
   "discord": {
-    "enabled": false,
-    "bot_token": "",
-    "channel_id": 0,
+    "enabled": true,
+    "bot_token": "",                     // NEVER commit the real token
+    "channel_id": 1462941538668773631,
     "command_prefix": "!",
     "stop_with_backup": true,
     "standby_when_stopped": true
-  },
-
-
-  // ── BUNGEECORD (proxy for seamless server switching) ─────────────────────────
-  //
-  // BungeeCord is a proxy that sits in front of your servers.
-  // It enables !server and !mirror to TRANSFER players seamlessly instead
-  // of just kicking them with an address to copy-paste.
-  //
-  // HOW IT WORKS:
-  //   Players connect to BungeeCord (proxy_port) instead of directly to the server.
-  //   BungeeCord routes them to the configured backend servers.
-  //   When a player types !mirror, mortups tells BungeeCord to transfer them.
-  //
-  // IMPORTANT PORT CHANGES REQUIRED:
-  //   Your main server must change from port 25565 to main_port (default 25566).
-  //   Players connect to BungeeCord on proxy_port (25565) as before.
-  //   Change server-port in server.properties to match main_port.
-  //
-  // BungeeCord.jar is downloaded automatically when enabled = true.
-  //
-  "bungeecord": {
-    "enabled": false,
-    "dir": "",                // Blank = bungee/ folder next to mortups.py
-    "java_exe": "java",
-    "proxy_port": 25565,      // Port players connect to (BungeeCord)
-    "main_port": 25566,       // Port the main Minecraft server listens on
-    "mirror_port": 25567,     // Port the mirror Minecraft server listens on
-    "online_mode": true       // Match your server's online-mode setting
-  },
-
-
-  // ── CALCULATOR ──────────────────────────────────────────────────────────────
-  //
-  // In-game command: !calc <expression>
-  // Example: !calc 2^10 * 1.5  ->  result shown only to the player who asked
-  // Supported: + - * / ^ % ( )  and numbers
-  //
-  "calculator": {
-    "enabled": true,
-    "private": true   // true = result shown only to the requester via /tell
   },
 
 
@@ -326,7 +250,7 @@ _DEFAULT_JSONC = r"""{
   // Does not require OP — mortups queries it via RCON.
   //
   "seed": {
-    "enabled": true
+    "enabled": false
   },
 
 
@@ -346,7 +270,7 @@ _DEFAULT_JSONC = r"""{
   // Discord:  !replay start  |  !replay stop  |  !replay status
   //
   "pcrc": {
-    "enabled": false,
+    "enabled": true,
     "pyz_path": "",               // Blank = auto-download to pcrc/ folder
     "work_dir": "",               // Blank = pcrc/ folder next to mortups.py
     "extra_args": [],
@@ -361,7 +285,7 @@ _DEFAULT_JSONC = r"""{
   // Forwards events from the main server to a secondary mirror server.
   // World sync copies world files from main to mirror (mirror briefly stopped).
   //
-  // In-game:  !mirror  (shows address or transfers via BungeeCord)
+  // In-game:  !mirror  (shows the address and kicks you so you can switch)
   // Discord:  !mirror status / sync / start / stop
   //
   // MAIN + CREATIVE (automatic):  set enabled = true and leave server_dir as
@@ -382,7 +306,7 @@ _DEFAULT_JSONC = r"""{
     "server_jar": "server.jar",
     "server_java_exe": "java",
     "server_ram_gb": 2,
-    "server_port": 25567,      // Must match bungeecord.mirror_port if you use BungeeCord
+    "server_port": 25567,
     "creative":   true,        // Auto-setup: gamemode=1 + force-gamemode
     "auto_start": true,        // Start the mirror together with the main server
     "public_address": "your-mirror-ip:25567",
@@ -415,8 +339,7 @@ _DEFAULT_JSONC = r"""{
     "discord_py":    true,   // pip install discord.py  (when Discord is enabled)
     "7zip_linux":    false,  // sudo apt install p7zip-full  (needs sudo)
     "7zip_macos":    false,  // brew install p7zip  (needs Homebrew)
-    "pcrc_download": true,   // Download PCRC.pyz from GitHub automatically
-    "bungee_download": true  // Download BungeeCord.jar automatically
+    "pcrc_download": true    // Download PCRC.pyz from GitHub automatically
   },
 
 
@@ -444,7 +367,6 @@ _DEFAULT_CFG: Dict[str, Any] = _parse_jsonc(_DEFAULT_JSONC)
 
 _CFG_JSONC     = _SCRIPT_DIR / "mortups.jsonc"
 _CFG_JSON      = _SCRIPT_DIR / "mortups.json"
-_ACCOUNTS_FILE = _SCRIPT_DIR / "mortups_accounts.json"
 
 _paused = False
 def _pause() -> None:
@@ -617,19 +539,6 @@ def _auto_download_pcrc() -> Optional[Path]:
             return dest
     except Exception as e:
         write_log(f"PCRC auto-download failed: {e}", "red", "INSTALL")
-    return None
-
-
-def _auto_download_bungee() -> Optional[Path]:
-    bc = _cfg["bungeecord"]
-    if not bc.get("enabled", False) or not _cfg["auto_install"].get("bungee_download", True):
-        return None
-    bd   = Path(bc["dir"]) if bc.get("dir") else _SCRIPT_DIR / "bungee"
-    bd.mkdir(parents=True, exist_ok=True)
-    dest = bd / "BungeeCord.jar"
-    url  = "https://ci.md-5.net/job/BungeeCord/lastSuccessfulBuild/artifact/bootstrap/target/BungeeCord.jar"
-    if _auto_download_file(url, dest, "BungeeCord.jar"):
-        return dest
     return None
 
 
@@ -1048,8 +957,6 @@ def invoke_restore(bname: str, proc: subprocess.Popen) -> bool:
 #  2. Chat line  — manager commands (!help, !backup, ...) and plain chat
 #  3. Join / leave events
 #
-#  Login is NOT read from the log (vanilla doesn't log player commands and
-#  chat text could fake it) — see LOGIN SYSTEM, it uses /trigger via RCON.
 #
 #  IMPORTANT: !backups MUST precede !backup in _RE_CMD alternation to
 #  avoid "!backups" matching as "!backup" with an extra "s".
@@ -1059,7 +966,7 @@ _RE_STOP  = re.compile(r"\[Server thread/INFO\]: Stopping the server\s*$")
 _RE_CHAT  = re.compile(r"\[Server thread/INFO\][^:]*: <(\w+)> (.+)")
 _RE_CMD   = re.compile(
     r"\[Server thread/INFO\][^:]*: <(\w+)>\s+"
-    r"(!(?:help|backups|backup|restore|save|server|mirror|calc|seed|replay)(?!\S)(?:\s+.*)?)$"
+    r"(!(?:help|backups|backup|restore|save|server|mirror|seed|replay)(?!\S)(?:\s+.*)?)$"
 )
 _RE_JOIN  = re.compile(r"\[Server thread/INFO\][^:]*: (\w+) joined the game")
 _RE_LEAVE = re.compile(r"\[Server thread/INFO\][^:]*: (\w+) left the game")
@@ -1069,7 +976,7 @@ def read_log(pos: int) -> Tuple[List,List,List,List,List,bool,int]:
     """
     Returns: (cmds, joins, leaves, auth_events, chat_lines, graceful_stop, new_pos)
       cmds       : [(player, command, arg), ...]
-      auth_events: [(player, "login"|"register", password), ...]
+      auth_events: always empty (kept for the tuple shape)
       chat_lines : [(player, message), ...]   for mirror forwarding
     """
     cmds: List=[]; joins: List=[]; leaves: List=[]; auth: List=[]; chat: List=[]
@@ -1111,398 +1018,6 @@ def read_log(pos: int) -> Tuple[List,List,List,List,List,bool,int]:
         pass
 
     return cmds, joins, leaves, auth, chat, graceful_stop, pos
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  NBT POSITION READER
-#
-#  Reads a player's saved position from world/playerdata/<UUID>.dat
-#  (gzip-compressed NBT).  No external library needed — we search for the
-#  "Pos" TAG_List binary header and unpack 3 big-endian doubles directly.
-#
-#  This gives us the player's DISCONNECTION position so we can teleport them
-#  back to it if they drift in spectator mode.
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _player_uuid(player: str) -> Optional[str]:
-    """Look up player UUID from usercache.json (maintained by the server)."""
-    uc = SERVER_DIR / "usercache.json"
-    if not uc.is_file(): return None
-    try:
-        for entry in json.loads(uc.read_text(encoding="utf-8")):
-            if entry.get("name","").lower() == player.lower():
-                return entry.get("uuid")
-    except Exception: pass
-    return None
-
-
-def _read_player_pos(player: str) -> Optional[Tuple[float, float, float]]:
-    """
-    Read the player's last saved position from their NBT playerdata file.
-
-    NBT binary layout for the Pos tag (TAG_List of TAG_Double):
-      \x09          — TAG_List (type ID 9)
-      \x00\x03Pos   — name: 2-byte length + "Pos"
-      \x06          — element type = TAG_Double (6)
-      \x00\x00\x00\x03 — 3 elements
-      [24 bytes]    — 3 × big-endian double = x, y, z
-    """
-    uuid = _player_uuid(player)
-    if not uuid: return None
-
-    nbt = SERVER_DIR / "world" / "playerdata" / f"{uuid}.dat"
-    if not nbt.is_file(): return None
-
-    try:
-        with gzip.open(str(nbt), "rb") as f:
-            data = f.read()
-
-        needle = b'\x09\x00\x03Pos\x06\x00\x00\x00\x03'
-        idx = data.find(needle)
-        if idx == -1: return None
-
-        x, y, z = struct.unpack(">ddd", data[idx+len(needle):idx+len(needle)+24])
-        return (x, y, z)
-    except Exception:
-        return None
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  SERVER.PROPERTIES HELPER
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _ensure_gamemode3() -> None:
-    """
-    Set gamemode=3 in server.properties when the login system is enabled.
-    This makes new players join in spectator mode BEFORE mortups even reacts,
-    completely eliminating the brief survival window where items could be dropped.
-    The change takes effect on the next server restart.
-    """
-    sp = SERVER_DIR / "server.properties"
-    if not sp.is_file(): return
-    try:
-        lines   = sp.read_text(encoding="utf-8", errors="replace").splitlines()
-        changed = False
-        for i, line in enumerate(lines):
-            if re.match(r"gamemode\s*=", line):
-                if not re.match(r"gamemode\s*=\s*3", line):
-                    lines[i] = "gamemode=3"
-                    changed   = True
-                break
-        else:
-            lines.append("gamemode=3")
-            changed = True
-
-        if changed:
-            write_log("[NOTICE] Login needs gamemode=3 in server.properties (new players join frozen).", "yellow", "LOGIN")
-            if not _ask(f"Change gamemode to 3 in {sp}? (a copy is saved as server.properties.bak)"):
-                write_log("Left server.properties as is. Players get a short survival window on join.", "yellow", "LOGIN")
-                return
-            shutil.copy2(sp, sp.with_name("server.properties.bak"))
-            sp.write_text("\n".join(lines)+"\n", encoding="utf-8")
-            write_log(
-                "Set gamemode=3 in server.properties for login system. "
-                "Restart the server to apply.",
-                "yellow", "LOGIN"
-            )
-    except Exception as e:
-        write_log(f"Could not modify server.properties: {e}", "red", "LOGIN")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  LOGIN SYSTEM
-#
-#  DESIGN:
-#    No teleport on join.  Minecraft already restores each player to their last
-#    disconnection position automatically.  mortups applies spectator + blindness
-#    IN PLACE, freezing the player exactly where they reconnected.
-#
-#    Movement prevention:
-#      Spectator mode allows flying.  We combat this by reading the player's
-#      position from their NBT file at join time and teleporting them back
-#      every 0.5 s (the poll interval when login is active).
-#
-#    Authentication:
-#      Players use /trigger register|login set <PIN> (vanilla, no OP,
-#      invisible to others).  mortups reads the score via RCON every 0.5 s.
-#
-#    On successful auth:
-#      gamemode survival  →  wait 300 ms  →  effect clear
-#      NO teleport — the player is already at their correct position.
-#
-#    Accounts:
-#      Stored in mortups_accounts.json as SHA-256(salt+password)+salt.
-# ─────────────────────────────────────────────────────────────────────────────
-
-_pending_login:    Dict[str, int]              = {}   # player_key -> failed attempts
-_pending_pos:      Dict[str, Tuple[float,...]] = {}   # player_key -> freeze position
-
-
-def _accts_load() -> Dict[str, Any]:
-    if not _ACCOUNTS_FILE.is_file(): return {}
-    try: return json.loads(_ACCOUNTS_FILE.read_text(encoding="utf-8"))
-    except Exception: write_log("Could not read accounts file.", "red", "LOGIN"); return {}
-
-
-def _accts_save(accts: Dict) -> None:
-    try: _ACCOUNTS_FILE.write_text(json.dumps(accts, indent=2), encoding="utf-8")
-    except Exception as e: write_log(f"Could not save accounts: {e}", "red", "LOGIN")
-
-
-def _hash_pw(pw: str, salt: str) -> str:
-    return hashlib.sha256((salt+pw).encode()).hexdigest()
-
-
-def _bar(player: str, text: str, color: str = "yellow") -> None:
-    """Actionbar message — only visible to the target player."""
-    invoke_rcon(f"title {player} actionbar {json.dumps({'text': text, 'color': color})}")
-
-
-def _login_freeze(player: str, is_registered: bool) -> None:
-    """
-    Freeze a player in place immediately after joining:
-      1. Read their last position from the NBT playerdata file
-      2. Apply spectator mode (prevents ALL inventory interaction)
-      3. Apply blindness (prevents seeing surroundings and coordinates)
-      4. Teleport to their saved position (counteracts any spectator drift)
-      5. Show a private actionbar prompt (invisible to other players)
-    """
-    key = player.lower()
-
-    # Read last known position from NBT before they can drift
-    pos = _read_player_pos(player)
-    if pos:
-        _pending_pos[key] = pos
-        invoke_rcon(f"tp {player} {pos[0]:.3f} {pos[1]:.3f} {pos[2]:.3f}")
-        time.sleep(0.1)
-
-    invoke_rcon(f"gamemode spectator {player}")
-
-    if _cfg["login"].get("blindness", True):
-        invoke_rcon(f"effect {player} minecraft:blindness 30 255 true")
-
-    if is_registered:
-        _bar(player, "Type /trigger login set <PIN> to enter.", "yellow")
-    else:
-        _bar(player, "Type /trigger register set <PIN> (numbers only) to create your account.", "yellow")
-
-
-def _login_restore(player: str) -> None:
-    """
-    Restore an authenticated player to survival mode in place.
-    No teleport — player is already at their correct position.
-    """
-    key = player.lower()
-    _pending_pos.pop(key, None)
-
-    invoke_rcon(f"gamemode survival {player}")
-    time.sleep(0.3)   # let the server apply the gamemode change
-    invoke_rcon(f"effect {player} clear")
-    _bar(player, "Login successful! Welcome.", "green")
-
-
-def _refresh_freeze(key: str) -> None:
-    """Re-apply blindness and TP back to last position.  Called every 0.5 s."""
-    if _cfg["login"].get("blindness", True):
-        invoke_rcon(f"effect {key} minecraft:blindness 30 255 true")
-    pos = _pending_pos.get(key)
-    if pos:
-        invoke_rcon(f"tp {key} {pos[0]:.3f} {pos[1]:.3f} {pos[2]:.3f}")
-
-
-_pending_name: Dict[str, str] = {}   # player_key -> real name (case matters for scoreboards)
-
-
-def _login_setup() -> None:
-    """Create the trigger objectives once (scoreboard only — no files touched by mortups)."""
-    for obj in ("login", "register"):
-        invoke_rcon(f"scoreboard objectives add {obj} trigger")
-
-
-def _arm_triggers(player: str) -> None:
-    """Reset both triggers to 0 and let the player use them again."""
-    for obj in ("login", "register"):
-        invoke_rcon(f"scoreboard players set {player} {obj} 0")
-        invoke_rcon(f"scoreboard players enable {player} {obj}")
-
-
-def _poll_auth_triggers() -> List[Tuple[str, str, str]]:
-    """
-    Vanilla 1.12.2 does not log player commands, so /login can't be read from
-    latest.log.  /trigger is vanilla, usable without OP and invisible to others:
-    the PIN arrives as a score that we read via RCON.
-    """
-    events = []
-    for key, name in list(_pending_name.items()):
-        if key not in _pending_login: continue
-        r = invoke_rcon(f"scoreboard players list {name}")
-        for action, val in re.findall(r"- (login|register): (-?\d+)", r):
-            if val != "0":
-                events.append((name, action, val))
-                _arm_triggers(name)
-    return events
-
-
-def process_auth_events(
-    joins: List[str], leaves: List[str],
-    auth_events: List[Tuple], log_pos: int
-) -> None:
-    """Handle all authentication events for one poll cycle."""
-    if not _cfg["login"]["enabled"]: return
-
-    accts = _accts_load()
-
-    auth_events = list(auth_events) + _poll_auth_triggers()
-
-    for player in joins:
-        key = player.lower()
-        _pending_login[key] = 0
-        write_log(f"'{player}' joined — awaiting authentication.", "yellow", "LOGIN")
-        _pending_name[key] = player
-        _arm_triggers(player)
-        _login_freeze(player, is_registered=(key in accts))
-
-    for player in leaves:
-        k = player.lower()
-        _pending_login.pop(k, None)
-        _pending_pos.pop(k, None)
-        _pending_name.pop(k, None)
-
-    lc  = _cfg["login"]
-    max_att = lc.get("max_attempts", 5)
-
-    for player, action, pw in auth_events:
-        key = player.lower()
-        if key not in _pending_login: continue   # already authed; ignore duplicate
-        if not pw:
-            _bar(player, f"Usage: /trigger {action} set <PIN>", "red"); continue
-
-        if action == "register":
-            if key in accts:
-                _bar(player, "Already registered. Use /trigger login set <PIN>", "red"); continue
-            salt = secrets.token_hex(16)
-            accts[key] = {"salt": salt, "hash": _hash_pw(pw, salt)}
-            _accts_save(accts)
-            _pending_login.pop(key, None); _pending_name.pop(key, None)
-            _login_restore(player)
-            write_log(f"'{player}' registered and logged in.", "green", "LOGIN")
-
-        elif action == "login":
-            if key not in accts:
-                _bar(player, "No account. Use /trigger register set <PIN>", "red"); continue
-            entry = accts[key]
-            if _hash_pw(pw, entry["salt"]) == entry["hash"]:
-                _pending_login.pop(key, None); _pending_name.pop(key, None)
-                _login_restore(player)
-                write_log(f"'{player}' logged in.", "green", "LOGIN")
-            else:
-                fails = _pending_login.get(key, 0) + 1
-                _pending_login[key] = fails
-                remaining = max(0, max_att - fails) if max_att > 0 else "∞"
-                _bar(player, f"Wrong password. Attempts left: {remaining}", "red")
-                write_log(f"'{player}' wrong password (attempt {fails}).", "yellow", "LOGIN")
-                if max_att > 0 and fails >= max_att:
-                    invoke_rcon(f"kick {player} {lc.get('kick_message','Too many failed attempts.')}")
-                    _pending_login.pop(key, None)
-                    _pending_pos.pop(key, None)
-                    write_log(f"'{player}' kicked: max attempts reached.", "yellow", "LOGIN")
-
-
-def refresh_login_effects() -> None:
-    """Re-apply blindness + TP for all pending players.  Called every 0.5 s."""
-    if not _cfg["login"]["enabled"]: return
-    for key in list(_pending_login):
-        _refresh_freeze(key)
-
-
-def _restore_online_pending() -> None:
-    """Re-freeze players who were online when mortups started (e.g., after restart)."""
-    if not _cfg["login"]["enabled"]: return
-    accts = _accts_load()
-    resp  = invoke_rcon("list")
-    if not resp: return
-    m = re.search(r"players online:\s*(.*)", resp, re.IGNORECASE)
-    if not m or not m.group(1).strip(): return
-    for player in [p.strip() for p in m.group(1).split(",") if p.strip()]:
-        key = player.lower()
-        _pending_login[key] = 0
-        _pending_name[key] = player
-        _arm_triggers(player)
-        _login_freeze(player, is_registered=(key in accts))
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  CALCULATOR
-#
-#  Safe expression evaluator using Python's AST module.
-#  Only numbers, basic arithmetic operators, and parentheses are allowed.
-#  No exec(), no eval(), no imports, no attribute access.
-# ─────────────────────────────────────────────────────────────────────────────
-
-_CALC_OPS = {
-    _ast_mod.Add:  operator.add,
-    _ast_mod.Sub:  operator.sub,
-    _ast_mod.Mult: operator.mul,
-    _ast_mod.Div:  operator.truediv,
-    _ast_mod.Pow:  operator.pow,
-    _ast_mod.Mod:  operator.mod,
-    _ast_mod.USub: operator.neg,
-    _ast_mod.UAdd: operator.pos,
-}
-
-
-def _safe_calc(expr: str) -> str:
-    """
-    Evaluate a mathematical expression safely.
-    Supports: + - * / ^ ** % ( )  and numeric literals.
-    Returns the result as a string, or an error message.
-    """
-    # Replace ^ with ** for user convenience
-    expr = expr.replace("^", "**")
-    try:
-        tree = _ast_mod.parse(expr.strip(), mode="eval")
-
-        def _eval(node):
-            if isinstance(node, _ast_mod.Expression):
-                return _eval(node.body)
-            if isinstance(node, _ast_mod.Constant):
-                if isinstance(node.value, (int, float)):
-                    return node.value
-                raise ValueError("Only numbers allowed")
-            if isinstance(node, _ast_mod.BinOp):
-                op = type(node.op)
-                if op not in _CALC_OPS:
-                    raise ValueError(f"Unsupported operator: {op.__name__}")
-                left, right = _eval(node.left), _eval(node.right)
-                # 9^9^9^9 would freeze the whole manager computing a giant integer
-                if op is _ast_mod.Pow and (abs(right) > 1000 or (abs(left) > 10000 and abs(right) > 20)):
-                    raise ValueError("number too big")
-                if op is _ast_mod.Mult and isinstance(left, int) and isinstance(right, int) \
-                        and left.bit_length() + right.bit_length() > 4000:
-                    raise ValueError("number too big")
-                return _CALC_OPS[op](left, right)
-            if isinstance(node, _ast_mod.UnaryOp):
-                op = type(node.op)
-                if op not in _CALC_OPS:
-                    raise ValueError(f"Unsupported operator: {op.__name__}")
-                return _CALC_OPS[op](_eval(node.operand))
-            raise ValueError(f"Unsupported expression: {type(node).__name__}")
-
-        result = _eval(tree)
-        if isinstance(result, float):
-            if result != result:           # NaN
-                return "Error: result is NaN"
-            if abs(result) == float("inf"):
-                return "Error: infinite result"
-            if result.is_integer():
-                return str(int(result))
-            return str(round(result, 8)).rstrip("0").rstrip(".")
-        return str(result)
-
-    except ZeroDivisionError:
-        return "Error: division by zero"
-    except Exception as e:
-        return f"Error: {e}"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1586,164 +1101,6 @@ def mirror_sync_world() -> str:
 def mirror_status() -> str:
     r=invoke_mirror_rcon("list")
     return f"Mirror online. {r}" if r else "Mirror offline or RCON unreachable."
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  BUNGEECORD MANAGER
-#
-#  BungeeCord is a Minecraft proxy that enables seamless server switching.
-#  With BungeeCord running, !server and !mirror teleport players between
-#  servers instead of kicking them with an address to copy-paste.
-#
-#  When BungeeCord is NOT running, !server and !mirror show the address
-#  and kick the player so they can reconnect manually.
-# ─────────────────────────────────────────────────────────────────────────────
-
-class _BungeeManager:
-    """Manages a BungeeCord proxy instance."""
-
-    _JAR_URL = (
-        "https://ci.md-5.net/job/BungeeCord/lastSuccessfulBuild"
-        "/artifact/bootstrap/target/BungeeCord.jar"
-    )
-
-    def __init__(self):
-        self.proc:        Optional[subprocess.Popen] = None
-        self._stdin_lock: threading.Lock             = threading.Lock()
-
-    def _bcfg(self) -> dict:
-        return _cfg.get("bungeecord", {})
-
-    def _bd(self) -> Path:
-        d = self._bcfg().get("dir","")
-        return Path(d) if d else _SCRIPT_DIR/"bungee"
-
-    def _jar(self) -> Path:
-        return self._bd()/"BungeeCord.jar"
-
-    def _gen_config(self) -> None:
-        bd  = self._bd(); bd.mkdir(parents=True, exist_ok=True)
-        bc  = self._bcfg()
-        cfg = self._bd()/"config.yml"
-        if cfg.is_file(): return    # don't overwrite existing config
-        pp  = bc.get("proxy_port",25565)
-        mp  = bc.get("main_port",25566)
-        mrp = bc.get("mirror_port",25567)
-        om  = str(bc.get("online_mode",True)).lower()
-        cfg.write_text(
-            f"server_connect_timeout: 5000\n"
-            f"listeners:\n"
-            f"- host: 0.0.0.0:{pp}\n"
-            f"  motd: '&1Minecraft'\n"
-            f"  tab_list: GLOBAL_PING\n"
-            f"  query_enabled: false\n"
-            f"  proxy_protocol: false\n"
-            f"  priorities:\n"
-            f"  - main\n"
-            f"  bind_local_address: true\n"
-            f"  forced_hosts: {{}}\n"
-            f"  max_players: 100\n"
-            f"  force_default_server: true\n"
-            f"servers:\n"
-            f"  main:\n"
-            f"    motd: '&1Main'\n"
-            f"    address: localhost:{mp}\n"
-            f"    restricted: false\n"
-            f"  mirror:\n"
-            f"    motd: '&1Mirror'\n"
-            f"    address: localhost:{mrp}\n"
-            f"    restricted: false\n"
-            f"groups: {{}}\npermissions: {{}}\n"
-            f"network_compression_threshold: 256\n"
-            f"connection_throttle: 4000\n"
-            f"connection_throttle_limit: 3\n"
-            f"log_commands: false\n"
-            f"online_mode: {om}\n"
-            f"forge_support: false\n"
-            f"disabled_commands:\n- disabledcommandhere\n"
-            f"prevent_proxy_connections: false\n"
-            f"player_limit: -1\n"
-            f"timeout: 30000\n"
-            f"log_pings: true\n"
-            f"ip_forward: true\n",
-            encoding="utf-8"
-        )
-        (self._bd()/"plugins").mkdir(exist_ok=True)
-        write_log(f"Generated BungeeCord config.yml at {cfg}", "green", "BUNGEE")
-        write_log(
-            f"NOTE: Change server-port to {self._bcfg().get('main_port',25566)} "
-            "in your main server.properties, then restart.",
-            "yellow", "BUNGEE"
-        )
-
-    def _pipe_output(self) -> None:
-        if not self.proc: return
-        try:
-            for raw in self.proc.stdout:
-                line=raw.decode("utf-8",errors="replace").rstrip()
-                if line: write_log(line,"blue","BUNGEE")
-        except Exception: pass
-
-    def start(self) -> str:
-        if self.proc and self.proc.poll() is None:
-            return "BungeeCord is already running."
-        jar = self._jar()
-        if not jar.is_file():
-            if not _auto_download_bungee():
-                return "BungeeCord.jar not found and download failed."
-        self._gen_config()
-        bc   = self._bcfg()
-        java = bc.get("java_exe","java")
-        try:
-            self.proc = subprocess.Popen(
-                [java,"-jar",str(jar)],
-                cwd=str(self._bd()),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-            )
-            threading.Thread(target=self._pipe_output, daemon=True, name="bungee-pipe").start()
-            write_log(f"BungeeCord started (PID {self.proc.pid}).", "blue", "BUNGEE")
-            return f"BungeeCord started (PID {self.proc.pid})."
-        except Exception as e:
-            return f"Failed to start BungeeCord: {e}"
-
-    def _send_cmd(self, cmd: str) -> None:
-        """Write a command to BungeeCord's stdin."""
-        if not self.proc or self.proc.poll() is not None: return
-        with self._stdin_lock:
-            try:
-                self.proc.stdin.write((cmd+"\n").encode())
-                self.proc.stdin.flush()
-            except Exception: pass
-
-    def transfer(self, player: str, server: str) -> bool:
-        """Transfer a player to a BungeeCord backend server."""
-        if not self.is_alive(): return False
-        self._send_cmd(f"send {player} {server}")
-        return True
-
-    def stop(self) -> str:
-        if not self.proc or self.proc.poll() is not None:
-            return "BungeeCord is not running."
-        self._send_cmd("end")
-        try: self.proc.wait(timeout=10)
-        except Exception:
-            try: self.proc.kill()
-            except Exception: pass
-        write_log("BungeeCord stopped.", "blue", "BUNGEE")
-        return "BungeeCord stopped."
-
-    def status(self) -> str:
-        if self.proc and self.proc.poll() is None:
-            return f"Running (PID {self.proc.pid})."
-        return "Not running."
-
-    def is_alive(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
-
-
-_bungee = _BungeeManager()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1859,11 +1216,8 @@ def _ingame_help(player: str) -> None:
     perms = _cfg["permissions"]
     bc    = _cfg["backups"]
     mr    = _cfg["mirror"]
-    lc    = _cfg["login"]
-    calc  = _cfg["calculator"]
     sd    = _cfg["seed"]
     pcrc  = _cfg["pcrc"]
-    bu    = _cfg["bungeecord"]
 
     lines = [f"{S}6[mortups v{_VERSION}] {S}eAvailable commands:"]
     def _add(cmd,desc,feature_on=True):
@@ -1877,14 +1231,10 @@ def _ingame_help(player: str) -> None:
         _add("backup",  "Create a manual backup  [optional name]")
         _add("backups", "List available backups")
         _add("restore", "Restore from a backup  <filename>  (restarts server)")
-    _add("server",  "Transfer to main server",   bu.get("enabled",False) or True)
-    _add("mirror",  "Transfer to mirror server", mr.get("enabled",False))
-    _add("calc",    "Calculator  <expression>",  calc.get("enabled",True))
+    _add("server",  "Show main server address")
+    _add("mirror",  "Go to the mirror server",   mr.get("enabled",False))
     _add("seed",    "Show world seed (private)",  sd.get("enabled",True))
     _add("replay",  "Control PCRC recorder  start/stop/status", pcrc.get("enabled",False))
-    if lc.get("enabled",False):
-        lines.append(f"{S}a/trigger login set {S}7<PIN> {S}f— Log in (private)")
-        lines.append(f"{S}a/trigger register set {S}7<PIN> {S}f— Create account (private)")
 
     for line in lines:
         invoke_rcon(f"say {line}")
@@ -1897,8 +1247,6 @@ def _discord_help() -> str:
     mr   = _cfg["mirror"]
     pcrc = _cfg["pcrc"]
     bot  = _cfg["bot_control"]
-    bu   = _cfg["bungeecord"]
-    calc = _cfg["calculator"]
     sd   = _cfg["seed"]
 
     parts = [f"**mortups v{_VERSION} — Command Reference**\n"]
@@ -1915,17 +1263,12 @@ def _discord_help() -> str:
     if mr.get("enabled",False):
         parts += ["\n**Mirror**",
                   f"`{pfx}mirror status / sync / start / stop`"]
-    if bu.get("enabled",False):
-        parts += ["\n**BungeeCord**",
-                  f"`{pfx}bungee start / stop / status`"]
     if pcrc.get("enabled",False):
         parts += ["\n**PCRC (Replay)**",
                   f"`{pfx}replay start / stop / status`"]
     if bot.get("enabled",False):
         parts += ["\n**Carpet Bots**",
                   f"`{pfx}bot list / spawn / kill / action`"]
-    if calc.get("enabled",True):
-        parts += ["\n**Calculator**", f"`{pfx}calc <expression>` (in-game only)"]
     if sd.get("enabled",True):
         parts += ["\n**World Seed**", f"`!seed` (in-game only, private)"]
 
@@ -2159,24 +1502,12 @@ def _start_discord_bot() -> None:
                 f"Config    : `{_active_cfg.name}`\n"
                 f"Channel   : `{cid}` {'✅' if message.channel.id==cid else '❌ WRONG'}\n"
                 f"Server    : PID `{pid}`  alive:`{alive}`\n"
-                f"Login     : `{'on' if _cfg['login']['enabled'] else 'off'}`\n"
                 f"Crash rst : `{'on' if _cfg['crash_restart']['enabled'] else 'off'}` "
                 f"count:`{_crash_count}`\n"
                 f"Mirror    : `{'on' if _cfg['mirror']['enabled'] else 'off'}`\n"
-                f"BungeeCord: `{_bungee.status()}`\n"
                 f"PCRC      : `{_pcrc.status()}`\n"
                 f"Bots      : `{sorted(_spawned_bots) or 'none'}`"
             )
-
-        elif cmd=="bungee":
-            bc2=_cfg["bungeecord"]
-            if not bc2.get("enabled",False):
-                await reply("❌ BungeeCord disabled (bungeecord.enabled in config)."); return
-            sub=arg.strip().lower()
-            if sub=="start":   r=await loop.run_in_executor(None,_bungee.start); await reply(f"🔀 {r}")
-            elif sub=="stop":  r=await loop.run_in_executor(None,_bungee.stop);  await reply(f"⏹️ {r}")
-            elif sub=="status": await reply(f"🔀 {_bungee.status()}")
-            else: await reply("Usage: `!bungee start / stop / status`")
 
         elif cmd=="replay":
             if not _cfg["pcrc"]["enabled"]:
@@ -2276,8 +1607,8 @@ def main() -> None:
     def row(t): print(f"  |{t:<{W}.{W}}|")
 
     cr=_cfg["crash_restart"]; dc=_cfg["discord"]; bc=_cfg["bot_control"]
-    mr=_cfg["mirror"];        pc=_cfg["pcrc"];    lg=_cfg["login"]
-    bk=_cfg["backups"];       bu=_cfg["bungeecord"]
+    mr=_cfg["mirror"];        pc=_cfg["pcrc"]
+    bk=_cfg["backups"]
 
     print(); print(border)
     row(f"             mortups  v{_VERSION}  by mortamc  ·  {_PLAT}            ")
@@ -2285,10 +1616,8 @@ def main() -> None:
     row(f"  Config    : {_active_cfg.name}")
     row(f"  RAM       : {_sc['min_ram_gb']}–{_sc['max_ram_gb']} GB")
     row(f"  Backup    : {'every '+str(bk['interval_min'])+'min  keep '+str(bk['retention_days'])+'d' if bk.get('enabled',True) else 'DISABLED'}")
-    row(f"  Login     : {'enabled' if lg['enabled'] else 'disabled'}")
     row(f"  Crash rst : {'enabled  max='+str(cr['max_retries']) if cr['enabled'] else 'disabled'}")
     row(f"  Mirror    : {'enabled' if mr['enabled'] else 'disabled'}")
-    row(f"  BungeeCord: {'enabled' if bu['enabled'] else 'disabled'}")
     row(f"  Hibernate : {'after '+str(_cfg['hibernate']['idle_min'])+' min empty' if _cfg['hibernate']['enabled'] else 'disabled'}")
     row(f"  Discord   : {'enabled' if dc['enabled'] else 'disabled'}")
     row(f"  Bot ctrl  : {'enabled (Carpet)' if bc['enabled'] else 'disabled'}")
@@ -2332,19 +1661,9 @@ def main() -> None:
     except Exception as e:
         write_log(f"Cannot cd to server dir: {e}","red","ERROR"); sys.exit(1)
 
-    # Auto-set gamemode=3 when login is enabled
-    if lg["enabled"]:
-        _ensure_gamemode3()
-        write_log("[NOTICE] Login uses /trigger: players register with a numeric PIN "
-                  "(/trigger register set 1234).", "yellow", "LOGIN")
-
     # Auto-download optional tools
     if pc.get("enabled",False) and not pc.get("pyz_path",""):
         _auto_download_pcrc()
-    if bu.get("enabled",False):
-        _auto_download_bungee()
-        result = _bungee.start()
-        write_log(f"BungeeCord: {result}", "blue","BUNGEE")
 
     _start_discord_bot()
 
@@ -2359,8 +1678,7 @@ def main() -> None:
         else 0.0
     )
 
-    # Poll interval: 0.5 s when login is enabled (rapid tp-back), 10 s otherwise
-    poll_sec = 0.5 if lg["enabled"] else 10
+    poll_sec = 10
 
     keep_running          = True
     restart_after_restore = False
@@ -2398,10 +1716,6 @@ def main() -> None:
 
         log_pos               = LOG_FILE.stat().st_size if LOG_FILE.is_file() else 0
         restart_after_restore = False
-        _pending_login.clear()
-        _pending_pos.clear()
-        if lg["enabled"]: _login_setup()
-        _restore_online_pending()
 
         server_was_stable = False
         hb               = _cfg["hibernate"]
@@ -2462,18 +1776,10 @@ def main() -> None:
             for p in leaves:   _mirror_leave(p)
             for p,m in chat_lines: _mirror_chat(p,m)
 
-            # Auth events (login system)
-            process_auth_events(joins,leaves,auth_events,log_pos)
-            refresh_login_effects()
 
             # In-game command dispatcher
             for player, cmd, arg in cmds:
                 write_log(f"In-game: '{player}' {cmd} {arg}","magenta","CMD")
-
-                # Block commands from unauthenticated players
-                if lg["enabled"] and player.lower() in _pending_login:
-                    _bar(player,"Authenticate first: /trigger login set <PIN>","red")
-                    continue
 
                 enabled, allowed = cmd_allowed(player, cmd.lstrip("!"))
                 if not enabled:
@@ -2535,43 +1841,17 @@ def main() -> None:
 
                 # ── !server ───────────────────────────────────────────────────
                 elif cmd=="!server":
-                    if bu.get("enabled",False) and _bungee.is_alive():
-                        ok=_bungee.transfer(player,"main")
-                        if not ok:
-                            invoke_rcon(f"say {S}c[Manager] {S}fTransfer failed.")
-                    else:
-                        addr=_sc.get("public_address","not configured")
-                        invoke_rcon(f"say {S}6[Server] {S}fMain server: {S}e{addr}")
-                        if not bu.get("enabled",False):
-                            invoke_rcon(f"kick {player} Connect to main server: {addr}")
+                    addr=_sc.get("public_address","not configured")
+                    invoke_rcon(f"say {S}6[Server] {S}fMain server: {S}e{addr}")
 
                 # ── !mirror ───────────────────────────────────────────────────
                 elif cmd=="!mirror":
                     if not mr.get("enabled",False):
                         invoke_rcon(f"say {S}c[Manager] {S}fMirror is not enabled.")
-                    elif bu.get("enabled",False) and _bungee.is_alive():
-                        ok=_bungee.transfer(player,"mirror")
-                        if not ok:
-                            invoke_rcon(f"say {S}c[Manager] {S}fTransfer failed.")
                     else:
                         addr=mr.get("public_address","not configured")
                         invoke_rcon(f"say {S}6[Mirror] {S}fMirror server: {S}e{addr}")
                         invoke_rcon(f"kick {player} Connect to mirror server: {addr}")
-
-                # ── !calc <expression> ────────────────────────────────────────
-                elif cmd=="!calc":
-                    if not _cfg["calculator"].get("enabled",True):
-                        invoke_rcon(f"say {S}c[Manager] {S}fCalculator is disabled.")
-                    elif not arg:
-                        invoke_rcon(f"tell {player} {S}cUsage: {S}e!calc <expression>")
-                        invoke_rcon(f"tell {player} {S}7Example: !calc 2^10 * 1.5")
-                    else:
-                        result=_safe_calc(arg)
-                        if _cfg["calculator"].get("private",True):
-                            invoke_rcon(f"tell {player} {S}6{arg} {S}f= {S}e{result}")
-                        else:
-                            invoke_rcon(f"say {S}6{player}: {S}f{arg} {S}7= {S}e{result}")
-                        write_log(f"'{player}' calc: {arg} = {result}","cyan","CALC")
 
                 # ── !seed ─────────────────────────────────────────────────────
                 elif cmd=="!seed":
@@ -2668,7 +1948,6 @@ def main() -> None:
 
     if _mirror_proc and _mirror_proc.poll() is None:
         write_log(f"Mirror: {mirror_stop()}", "blue","MIRROR")
-    if bu.get("enabled",False) and _bungee.is_alive(): _bungee.stop()
     if _pcrc.is_alive(): _pcrc.stop()
     print()
     write_log("Manager stopped.", "darkgray","INFO")
