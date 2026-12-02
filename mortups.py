@@ -1209,15 +1209,25 @@ def mirror_sync_world() -> str:
     if not pairs:
         return (f"SMP world not found: {SERVER_DIR / _level_name(SERVER_DIR)} "
                 "(level-name in server.properties). Nothing was changed.")
+    if side_rcon("mirror", "list") and not side_running("mirror"):
+        return "The mirror is running but wasn't started by mortups — stop it first. Nothing was changed."
     write_log("World sync: saving main server...", "cyan", "MIRROR")
-    server_console("save-all"); time.sleep(3)
     was_running = side_running("mirror")
     if was_running: mirror_stop(); time.sleep(5)
     copied=[]
-    for src, dst in pairs:
-        if dst.is_dir(): shutil.rmtree(dst, ignore_errors=True)
-        try: shutil.copytree(str(src),str(dst)); copied.append(f"{src.name} -> {dst.name}")
-        except Exception as e: write_log(f"Failed to copy {src.name}: {e}","red","MIRROR")
+    with _backup_lock:   # never at the same time as a backup (both pause SMP saving)
+        # Pause SMP autosave so no chunk is half-written while we copy; console = safe thread
+        server_console("save-off"); server_console("save-all")
+        time.sleep(_cfg["backups"].get("save_all_wait_sec", 5))
+        try:
+            for src, dst in pairs:
+                if dst.is_dir(): shutil.rmtree(dst, ignore_errors=True)
+                try:
+                    shutil.copytree(str(src), str(dst), ignore=shutil.ignore_patterns("session.lock"))
+                    copied.append(f"{src.name} -> {dst.name}")
+                except Exception as e: write_log(f"Failed to copy {src.name}: {e}","red","MIRROR")
+        finally:
+            server_console("save-on")
     if was_running: time.sleep(2); mirror_start()
     return f"World sync done. Copied: {', '.join(copied) or 'none'}."
 
