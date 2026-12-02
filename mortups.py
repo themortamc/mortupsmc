@@ -1505,6 +1505,21 @@ _discord_send_fn: Optional[Callable[...,Any]]    = None
 _spawned_bots:    Set[str]                        = set()
 
 
+_sync_pending: Dict[int, float] = {}   # Discord channel id -> when !sync was asked
+
+
+def _sync_needs_confirm(channel_id: int, confirmed: bool, pfx: str) -> Optional[str]:
+    """!sync wipes the mirror's world: ask first, run only on '<sync> confirm' within 60 s."""
+    if not confirmed:
+        _sync_pending[channel_id] = time.time()
+        return ("⚠️ **Sync** replaces the mirror world with a fresh copy of the SMP. "
+                "The mirror restarts and **everything built there since the last sync is lost**.\n"
+                f"To go ahead, type `{pfx}sync confirm` (mirror channel) or `{pfx}mirror sync confirm` within 60 s.")
+    if time.time() - _sync_pending.pop(channel_id, 0) > 60:
+        return f"⌛ Nothing to confirm. Type `{pfx}sync` first."
+    return None
+
+
 def discord_send(msg: str, key: str = "smp", chat: bool = False) -> None:
     """key = which server (smp / mirror / cmp).  chat=True: bridge message."""
     if _discord_send_fn:
@@ -1646,7 +1661,9 @@ def _start_discord_bot() -> None:
                 await reply("❌ Mirror disabled (mirror.enabled in config)."); return
             sub=arg.strip().lower()
             if sub=="status": r=await loop.run_in_executor(None,mirror_status); await reply(f"🪞 {r}")
-            elif sub=="sync":
+            elif sub.split()[:1]==["sync"]:
+                warn=_sync_needs_confirm(message.channel.id, sub=="sync confirm", pfx)
+                if warn: await reply(warn); return
                 await reply("⏳ Syncing world files...")
                 r=await loop.run_in_executor(None,mirror_sync_world); await reply(f"🪞 {r}")
             elif sub=="start": r=await loop.run_in_executor(None,mirror_start); await reply(f"▶️ {r}")
@@ -1710,6 +1727,8 @@ def _start_discord_bot() -> None:
                                        f"<{message.author.display_name}> {arg[:200]}")
             await reply("✅ Sent.")
         elif cmd == "sync" and key == "mirror":
+            warn = _sync_needs_confirm(message.channel.id, arg.lower() == "confirm", pfx)
+            if warn: await reply(warn); return
             await reply("⏳ Copying the SMP world to the mirror...")
             await reply("🪞 " + await loop.run_in_executor(None, mirror_sync_world))
         else:
